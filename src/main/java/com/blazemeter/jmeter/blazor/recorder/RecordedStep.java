@@ -10,6 +10,7 @@ public final class RecordedStep {
         CONNECT,
         NAVIGATE,
         INVOKE,
+        TYPE,
         DISCONNECT
     }
 
@@ -17,28 +18,43 @@ public final class RecordedStep {
     private final String value;
     private final String arguments;
     private final String label;
+    private final long eventHandlerId;
+    private final Long componentId;
+    private final String eventTypes;
 
-    private RecordedStep(Kind kind, String value, String arguments, String label) {
+    private RecordedStep(Kind kind, String value, String arguments, String label, long eventHandlerId,
+            Long componentId, String eventTypes) {
         this.kind = kind;
         this.value = value;
         this.arguments = arguments == null ? "" : arguments;
         this.label = label;
+        this.eventHandlerId = eventHandlerId;
+        this.componentId = componentId;
+        this.eventTypes = eventTypes == null ? "" : eventTypes;
     }
 
     public static RecordedStep connect(String url) {
-        return new RecordedStep(Kind.CONNECT, url, "", "Blazor connect " + path(url));
+        return new RecordedStep(Kind.CONNECT, url, "", "Blazor connect " + path(url), 0L, null, "");
     }
 
     public static RecordedStep navigate(String url) {
-        return new RecordedStep(Kind.NAVIGATE, url, "", "Blazor go to " + path(url));
+        return new RecordedStep(Kind.NAVIGATE, url, "", "Blazor go to " + path(url), 0L, null, "");
     }
 
     public static RecordedStep invoke(String target, String argumentsJson) {
-        return new RecordedStep(Kind.INVOKE, target, argumentsJson, "Blazor " + target);
+        return new RecordedStep(Kind.INVOKE, target, argumentsJson, "Blazor " + target, 0L, null, "");
+    }
+
+    public static RecordedStep type(String inputValue, long eventHandlerId, Long componentId, String eventTypes) {
+        String shown = inputValue == null ? "" : inputValue;
+        String label = componentId == null
+                ? "Blazor type #" + eventHandlerId + " = " + shown
+                : "Blazor type c" + componentId + " = " + shown;
+        return new RecordedStep(Kind.TYPE, shown, "", label, eventHandlerId, componentId, eventTypes);
     }
 
     public static RecordedStep disconnect() {
-        return new RecordedStep(Kind.DISCONNECT, "", "", "Blazor disconnect");
+        return new RecordedStep(Kind.DISCONNECT, "", "", "Blazor disconnect", 0L, null, "");
     }
 
     public Kind kind() {
@@ -55,6 +71,18 @@ public final class RecordedStep {
 
     public String label() {
         return label;
+    }
+
+    public long eventHandlerId() {
+        return eventHandlerId;
+    }
+
+    public Long componentId() {
+        return componentId;
+    }
+
+    public String eventTypes() {
+        return eventTypes;
     }
 
     private static String path(String url) {

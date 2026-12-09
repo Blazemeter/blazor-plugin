@@ -1,6 +1,7 @@
 package com.blazemeter.jmeter.blazor.recorder;
 
 import com.blazemeter.jmeter.blazor.protocol.BlazorPack;
+import com.blazemeter.jmeter.blazor.protocol.DispatchEvent;
 import com.blazemeter.jmeter.blazor.protocol.Json;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -56,6 +57,7 @@ public final class RecordingProxy {
     private String lastFullPage;
     private String circuitPage;
     private boolean circuitOpen;
+    private final InputEventBuffer inputBuffer = new InputEventBuffer(this::emitBufferedStep);
 
     public synchronized void start(int port) throws IOException {
         if (server != null) {
@@ -94,6 +96,9 @@ public final class RecordingProxy {
     }
 
     public void stop() {
+        for (RecordedStep typed : inputBuffer.flush()) {
+            emitBufferedStep(typed);
+        }
         RecordedStep disconnect = null;
         List<ServerSocket> sockets;
         synchronized (this) {
@@ -158,9 +163,15 @@ public final class RecordingProxy {
 
     /**
      * Turns one client WebSocket message into user-level steps. SignalR
-     * lifecycle messages are dropped.
+     * lifecycle messages are dropped. Without a buffer, text
+     * {@code DispatchEventAsync} events become one {@link RecordedStep.Kind#TYPE}
+     * each; with a buffer they coalesce per field.
      */
     public static List<RecordedStep> userSteps(byte[] payload, String currentPage) {
+        return userSteps(payload, currentPage, null);
+    }
+
+    public static List<RecordedStep> userSteps(byte[] payload, String currentPage, InputEventBuffer buffer) {
         if (payload == null || payload.length == 0 || payload[0] == '{') {
             return List.of();
         }
@@ -172,23 +183,67 @@ public final class RecordingProxy {
         }
         List<RecordedStep> steps = new ArrayList<>();
         for (List<Object> message : messages) {
-            if (BlazorPack.type(message) != BlazorPack.INVOCATION) {
-                continue;
-            }
-            String target = BlazorPack.target(message);
-            if (target == null || IGNORED.contains(target)) {
-                continue;
-            }
-            List<Object> arguments = BlazorPack.arguments(message);
-            if ("OnLocationChanged".equals(target)) {
-                if (!arguments.isEmpty() && arguments.get(0) instanceof String url && !samePage(url, currentPage)) {
-                    steps.add(RecordedStep.navigate(url));
-                }
-                continue;
-            }
-            steps.add(RecordedStep.invoke(target, Json.write(arguments)));
+            appendUserStep(steps, message, currentPage, buffer);
         }
         return steps;
+    }
+
+    private static void appendUserStep(List<RecordedStep> steps, List<Object> message, String currentPage,
+            InputEventBuffer buffer) {
+        if (BlazorPack.type(message) != BlazorPack.INVOCATION) {
+            return;
+        }
+        String target = BlazorPack.target(message);
+        if (target == null || IGNORED.contains(target)) {
+            return;
+        }
+        List<Object> arguments = BlazorPack.arguments(message);
+        if ("OnLocationChanged".equals(target)) {
+            appendNavigation(steps, arguments, currentPage, buffer);
+            return;
+        }
+        if (DispatchEvent.HUB_METHOD.equals(target)) {
+            DispatchEvent event = DispatchEvent.parseHubArguments(arguments);
+            if (DispatchEvent.isTextEntry(event)) {
+                appendTextEntry(steps, event, buffer);
+                return;
+            }
+        }
+        flushBuffer(steps, buffer);
+        steps.add(RecordedStep.invoke(target, Json.write(arguments)));
+    }
+
+    private static void appendNavigation(List<RecordedStep> steps, List<Object> arguments, String currentPage,
+            InputEventBuffer buffer) {
+        flushBuffer(steps, buffer);
+        if (!arguments.isEmpty() && arguments.get(0) instanceof String url && !samePage(url, currentPage)) {
+            steps.add(RecordedStep.navigate(url));
+        }
+    }
+
+    private static void appendTextEntry(List<RecordedStep> steps, DispatchEvent event, InputEventBuffer buffer) {
+        if (buffer != null) {
+            steps.addAll(buffer.offer(event));
+            return;
+        }
+        steps.add(RecordedStep.type(event.valueAsString(), event.eventHandlerId(), event.componentId(),
+                event.eventName()));
+    }
+
+    private static void flushBuffer(List<RecordedStep> steps, InputEventBuffer buffer) {
+        if (buffer != null) {
+            steps.addAll(buffer.flush());
+        }
+    }
+
+    private void emitBufferedStep(RecordedStep step) {
+        if (step == null) {
+            return;
+        }
+        synchronized (this) {
+            steps.add(step);
+        }
+        notifyStep(step);
     }
 
     private void acceptLoop(ServerSocket socket) {
@@ -405,7 +460,7 @@ public final class RecordingProxy {
         synchronized (this) {
             page = circuitPage;
         }
-        List<RecordedStep> translated = userSteps(payload, page);
+        List<RecordedStep> translated = userSteps(payload, page, inputBuffer);
         if (translated.isEmpty()) {
             return;
         }

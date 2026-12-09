@@ -3,10 +3,14 @@ package com.blazemeter.jmeter.blazor;
 import com.blazemeter.jmeter.blazor.client.BlazorException;
 import com.blazemeter.jmeter.blazor.client.BlazorSession;
 import com.blazemeter.jmeter.blazor.client.SessionRegistry;
+import com.blazemeter.jmeter.blazor.protocol.DispatchEvent;
 import com.blazemeter.jmeter.blazor.protocol.Json;
+import com.blazemeter.jmeter.blazor.recorder.InputExpander;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.jmeter.samplers.AbstractSampler;
 import org.apache.jmeter.samplers.Entry;
 import org.apache.jmeter.samplers.SampleResult;
@@ -14,7 +18,9 @@ import org.apache.jmeter.testelement.ThreadListener;
 
 /**
  * Drives one step of a Blazor Server circuit. Connect opens the circuit from
- * a live page. Navigate and Invoke reuse it. Disconnect closes it.
+ * a live page. Navigate, Invoke and Type reuse it. Disconnect closes it.
+ * Type expands a resolved value into progressive DispatchEventAsync frames
+ * and reports each as a sub-result.
  */
 public class BlazorSampler extends AbstractSampler implements ThreadListener {
 
@@ -27,10 +33,15 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
     public static final String TARGET = "BlazorSampler.target";
     public static final String ARGUMENTS = "BlazorSampler.arguments";
     public static final String TIMEOUT = "BlazorSampler.timeout";
+    public static final String INPUT_VALUE = "BlazorSampler.inputValue";
+    public static final String EVENT_HANDLER_ID = "BlazorSampler.eventHandlerId";
+    public static final String COMPONENT_ID = "BlazorSampler.componentId";
+    public static final String EVENT_TYPES = "BlazorSampler.eventTypes";
 
     public static final String CONNECT = "Connect";
     public static final String NAVIGATE = "Navigate";
     public static final String INVOKE = "Invoke";
+    public static final String TYPE = "Type";
     public static final String DISCONNECT = "Disconnect";
 
     public void setServerUrl(String serverUrl) {
@@ -91,6 +102,38 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
         return getPropertyAsString(TIMEOUT, "20000");
     }
 
+    public void setInputValue(String inputValue) {
+        setProperty(INPUT_VALUE, inputValue);
+    }
+
+    public String getInputValue() {
+        return getPropertyAsString(INPUT_VALUE, "");
+    }
+
+    public void setEventHandlerId(String eventHandlerId) {
+        setProperty(EVENT_HANDLER_ID, eventHandlerId);
+    }
+
+    public String getEventHandlerId() {
+        return getPropertyAsString(EVENT_HANDLER_ID, "0");
+    }
+
+    public void setComponentId(String componentId) {
+        setProperty(COMPONENT_ID, componentId);
+    }
+
+    public String getComponentId() {
+        return getPropertyAsString(COMPONENT_ID, "");
+    }
+
+    public void setEventTypes(String eventTypes) {
+        setProperty(EVENT_TYPES, eventTypes);
+    }
+
+    public String getEventTypes() {
+        return getPropertyAsString(EVENT_TYPES, "change");
+    }
+
     public int timeoutMs() {
         try {
             return Math.max(1000, Integer.parseInt(getTimeout().trim()));
@@ -108,60 +151,157 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
         result.setSamplerData(describe());
         result.sampleStart();
         try {
-            String body = perform();
-            result.setResponseData(body, StandardCharsets.UTF_8.name());
-            result.setResponseCode("200");
-            result.setResponseMessage("OK");
-            result.setSuccessful(true);
+            if (TYPE.equalsIgnoreCase(getAction())) {
+                performType(result);
+            } else {
+                succeed(result, perform());
+            }
         } catch (BlazorException ex) {
-            fail(result, ex.getMessage(), ex.report());
+            fail(result, ex.getMessage(), blazorFailureBody(ex));
         } catch (Exception ex) {
-            StringWriter stack = new StringWriter();
-            ex.printStackTrace(new PrintWriter(stack));
             String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-            fail(result, message, stack.toString());
+            fail(result, message, stackTrace(ex));
         } finally {
             result.sampleEnd();
         }
         return result;
     }
 
+    private void performType(SampleResult parent) throws Exception {
+        List<InputExpander.Frame> frames = InputExpander.expand(
+                getInputValue(),
+                parseLong(getEventHandlerId(), 0L),
+                parseOptionalLong(getComponentId()),
+                getEventTypes());
+        BlazorSession circuit = session();
+        List<String> transcripts = new ArrayList<>();
+        boolean ok = true;
+        for (InputExpander.Frame frame : frames) {
+            SampleResult child = invokeTypeFrame(circuit, frame);
+            parent.addSubResult(child);
+            transcripts.add(responseText(child));
+            if (!child.isSuccessful()) {
+                ok = false;
+                break;
+            }
+        }
+        finishTypeParent(parent, transcripts, frames.size(), ok);
+    }
+
+    private static SampleResult invokeTypeFrame(BlazorSession circuit, InputExpander.Frame frame) {
+        SampleResult child = newTypeChild(frame);
+        child.sampleStart();
+        try {
+            succeed(child, circuit.invoke(DispatchEvent.HUB_METHOD, frame.hubArguments()));
+        } catch (BlazorException ex) {
+            fail(child, ex.getMessage(), blazorFailureBody(ex));
+        } catch (Exception ex) {
+            fail(child, ex.getMessage(), stackTrace(ex));
+        } finally {
+            child.sampleEnd();
+        }
+        return child;
+    }
+
+    private static SampleResult newTypeChild(InputExpander.Frame frame) {
+        SampleResult child = new SampleResult();
+        child.setSampleLabel(frame.label());
+        child.setDataType(SampleResult.TEXT);
+        child.setSamplerData(DispatchEvent.HUB_METHOD + "\n" + frame.argsJson());
+        return child;
+    }
+
+    private static void succeed(SampleResult result, String body) {
+        result.setResponseData(body, StandardCharsets.UTF_8.name());
+        result.setResponseCode("200");
+        result.setResponseMessage("OK");
+        result.setSuccessful(true);
+    }
+
+    private static void finishTypeParent(SampleResult parent, List<String> transcripts, int frameCount,
+            boolean ok) {
+        String body = String.join("\n---\n", transcripts);
+        if (ok) {
+            succeed(parent, body);
+            parent.setResponseMessage("OK (" + frameCount + " frames)");
+            return;
+        }
+        parent.setResponseData(body, StandardCharsets.UTF_8.name());
+        parent.setResponseCode("500");
+        parent.setResponseMessage("Type expansion failed");
+        parent.setSuccessful(false);
+    }
+
+    private static String responseText(SampleResult result) {
+        byte[] data = result.getResponseData();
+        return data == null ? "" : new String(data, StandardCharsets.UTF_8);
+    }
+
     private String perform() throws Exception {
         String action = getAction();
         if (CONNECT.equalsIgnoreCase(action)) {
-            if (getServerUrl().isBlank()) {
-                throw new IllegalArgumentException("Server URL is empty");
-            }
-            BlazorSession session = new BlazorSession(timeoutMs());
-            SessionRegistry.replace(getConnection(), session);
-            try {
-                return session.open(getServerUrl().trim());
-            } catch (Exception ex) {
-                SessionRegistry.remove(getConnection(), session);
-                session.close();
-                throw ex;
-            }
+            return connect();
         }
         if (NAVIGATE.equalsIgnoreCase(action)) {
-            if (getLocation().isBlank()) {
-                throw new IllegalArgumentException("Location is empty");
-            }
-            return session().navigate(getLocation().trim());
+            return navigate();
         }
         if (INVOKE.equalsIgnoreCase(action)) {
-            if (getTarget().isBlank()) {
-                throw new IllegalArgumentException("Hub method is empty");
-            }
-            return session().invoke(getTarget().trim(), Json.parseArray(getArguments()));
+            return invoke();
         }
         if (DISCONNECT.equalsIgnoreCase(action)) {
-            BlazorSession session = SessionRegistry.take(getConnection());
-            if (session == null) {
-                return "No open circuit";
-            }
-            return session.close();
+            return disconnect();
         }
         throw new IllegalArgumentException("Unknown action " + action);
+    }
+
+    private String connect() throws Exception {
+        if (getServerUrl().isBlank()) {
+            throw new IllegalArgumentException("Server URL is empty");
+        }
+        BlazorSession session = new BlazorSession(timeoutMs());
+        SessionRegistry.replace(getConnection(), session);
+        try {
+            return session.open(getServerUrl().trim());
+        } catch (Exception ex) {
+            SessionRegistry.remove(getConnection(), session);
+            session.close();
+            throw ex;
+        }
+    }
+
+    private String navigate() throws Exception {
+        if (getLocation().isBlank()) {
+            throw new IllegalArgumentException("Location is empty");
+        }
+        return session().navigate(getLocation().trim());
+    }
+
+    private String invoke() throws Exception {
+        if (getTarget().isBlank()) {
+            throw new IllegalArgumentException("Hub method is empty");
+        }
+        return session().invoke(getTarget().trim(), Json.parseArray(getArguments()));
+    }
+
+    private String disconnect() throws Exception {
+        BlazorSession session = SessionRegistry.take(getConnection());
+        if (session == null) {
+            return "No open circuit";
+        }
+        return session.close();
+    }
+
+    private static String blazorFailureBody(BlazorException ex) {
+        if (ex.report() != null && !ex.report().isEmpty()) {
+            return ex.report();
+        }
+        return ex.getMessage() == null ? "" : ex.getMessage();
+    }
+
+    private static String stackTrace(Exception ex) {
+        StringWriter stack = new StringWriter();
+        ex.printStackTrace(new PrintWriter(stack));
+        return stack.toString();
     }
 
     private BlazorSession session() {
@@ -181,6 +321,9 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
         if (NAVIGATE.equalsIgnoreCase(action)) {
             return "Navigate " + getLocation();
         }
+        if (TYPE.equalsIgnoreCase(action)) {
+            return "Type " + getInputValue() + " [" + getEventTypes() + "]";
+        }
         if (INVOKE.equalsIgnoreCase(action)) {
             return "Invoke " + getTarget() + "\n" + getArguments();
         }
@@ -195,8 +338,30 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
     }
 
     private static String shorten(String message) {
+        if (message == null) {
+            return "Blazor circuit failed";
+        }
         String line = message.replace('\n', ' ').trim();
         return line.length() > 200 ? line.substring(0, 200) : line;
+    }
+
+    private static long parseLong(String text, long fallback) {
+        try {
+            return Long.parseLong(text == null ? "" : text.trim());
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
+    private static Long parseOptionalLong(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(text.trim());
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     @Override

@@ -505,6 +505,14 @@ public class BlazorRecorderGui extends AbstractJMeterGuiComponent {
                 sampler.setAction(BlazorSampler.NAVIGATE);
                 sampler.setServerUrl(serverField(serverUrl));
                 sampler.setLocation(RecordedServer.reference(step.value(), serverOrigin, serverVariable));
+            } else if (step.kind() == RecordedStep.Kind.TYPE) {
+                sampler.setAction(BlazorSampler.TYPE);
+                sampler.setServerUrl(serverField(serverUrl));
+                sampler.setInputValue(step.value());
+                sampler.setEventHandlerId(Long.toString(step.eventHandlerId()));
+                sampler.setComponentId(step.componentId() == null ? "" : Long.toString(step.componentId()));
+                sampler.setEventTypes(step.eventTypes());
+                sampler.setTarget(com.blazemeter.jmeter.blazor.protocol.DispatchEvent.HUB_METHOD);
             } else if (step.kind() == RecordedStep.Kind.INVOKE) {
                 sampler.setAction(BlazorSampler.INVOKE);
                 sampler.setServerUrl(serverField(serverUrl));

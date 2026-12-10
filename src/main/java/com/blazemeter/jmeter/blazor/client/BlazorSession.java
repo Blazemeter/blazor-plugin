@@ -70,8 +70,9 @@ import org.slf4j.LoggerFactory;
  * HTTP and the WebSocket are Jetty 12. HTTP/2 is offered first. TLS
  * negotiates with ALPN and falls back to HTTP/1.1, including the socket
  * when the server does not allow a WebSocket on HTTP/2. A certificate that
- * is not in the Java trust store is accepted for that session, which is how
- * a local development site replays. Clear-text has no ALPN, so a failed
+ * is not in the Java trust store is accepted, which is how a local
+ * development site replays; later circuits to that site skip the failed
+ * handshake and share one trust-all client. Clear-text has no ALPN, so a failed
  * HTTP/2 attempt is retried once as HTTP/1.1 and that authority stays on
  * HTTP/1.1. TLS does the same when the server ignores ALPN and answers the
  * HTTP/2 attempt in HTTP/1.1. One shared client serves every direct
@@ -87,8 +88,12 @@ public final class BlazorSession {
     private static final Logger LOG = LoggerFactory.getLogger(BlazorSession.class);
     private static final Object CLIENTS = new Object();
     private static volatile JettyStack sharedStack;
+    /** Shared by direct circuits to sites whose certificate Java does not trust. */
+    private static volatile JettyStack sharedTrustingStack;
     /** Authorities whose HTTP/2 attempt failed. */
     private static final ConcurrentHashMap<String, Boolean> HTTP1_ONLY = new ConcurrentHashMap<>();
+    /** Authorities whose certificate is not in the Java trust store. */
+    private static final ConcurrentHashMap<String, Boolean> UNTRUSTED = new ConcurrentHashMap<>();
     private static final List<String> HTTP2_MISMATCH_CODES = List.of(
             "frame_size_error", "protocol_error", "compression_error",
             "http_1_1_required_error", "inadequate_security_error");
@@ -124,8 +129,12 @@ public final class BlazorSession {
     public synchronized String open(String pageUrl) throws BlazorException {
         beginCall();
         try {
-            this.transport = JettyStack.open(proxy);
             URI requested = URI.create(pageUrl);
+            boolean untrusted = untrusted(requested);
+            if (untrusted) {
+                noteUntrusted(requested);
+            }
+            this.transport = JettyStack.open(proxy, untrusted);
             HttpResult home = get(requested, null);
             requireHttp(home, "page");
             PageDocument document = PageDocument.parse(home.finalUri, home.body);
@@ -528,7 +537,18 @@ public final class BlazorSession {
     private void noteUntrusted(URI uri) {
         String line = "The certificate for " + uri + " is not in the Java trust store; continuing anyway";
         log(line);
-        LOG.info(line);
+        if (rememberUntrusted(uri)) {
+            LOG.info(line);
+        }
+    }
+
+    /** True the first time an authority is recorded. */
+    static boolean rememberUntrusted(URI uri) {
+        return UNTRUSTED.putIfAbsent(authority(uri), Boolean.TRUE) == null;
+    }
+
+    static boolean untrusted(URI uri) {
+        return UNTRUSTED.containsKey(authority(uri));
     }
 
     private static boolean untrustedCertificate(Throwable failure) {
@@ -898,18 +918,12 @@ public final class BlazorSession {
             return trustServer;
         }
 
-        private static JettyStack open(InetSocketAddress proxy) throws Exception {
-            return open(proxy, false);
-        }
-
         private static JettyStack open(InetSocketAddress proxy, boolean trustServer) throws Exception {
-            if (proxy == null && !trustServer) {
-                return shared();
+            if (proxy == null) {
+                return trustServer ? sharedTrusting() : shared();
             }
             HttpClient http = newHttpClient(trustServer);
-            if (proxy != null) {
-                http.getProxyConfiguration().addProxy(new HttpProxy(proxy.getHostString(), proxy.getPort()));
-            }
+            http.getProxyConfiguration().addProxy(new HttpProxy(proxy.getHostString(), proxy.getPort()));
             return start(http, false, trustServer);
         }
 
@@ -923,6 +937,19 @@ public final class BlazorSession {
                     sharedStack = start(newHttpClient(false), true, false);
                 }
                 return sharedStack;
+            }
+        }
+
+        private static JettyStack sharedTrusting() throws Exception {
+            JettyStack existing = sharedTrustingStack;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (CLIENTS) {
+                if (sharedTrustingStack == null) {
+                    sharedTrustingStack = start(newHttpClient(true), true, true);
+                }
+                return sharedTrustingStack;
             }
         }
 

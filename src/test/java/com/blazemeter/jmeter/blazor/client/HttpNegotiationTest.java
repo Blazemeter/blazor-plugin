@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.URI;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
@@ -69,6 +70,16 @@ class HttpNegotiationTest {
     void clearTextFallsBackOnAnyFailure() {
         Request http = CLIENT.newRequest("http://localhost:5019/");
         assertTrue(BlazorSession.canFallback(http, new IOException("Connection reset")));
+    }
+
+    @Test
+    void untrustedSiteIsRememberedOncePerAuthority() {
+        URI page = URI.create("https://untrusted.example/");
+        assertFalse(BlazorSession.untrusted(page));
+        assertTrue(BlazorSession.rememberUntrusted(page));
+        assertFalse(BlazorSession.rememberUntrusted(URI.create("https://untrusted.example:443/other")));
+        assertTrue(BlazorSession.untrusted(URI.create("wss://untrusted.example/_blazor")));
+        assertFalse(BlazorSession.untrusted(URI.create("https://untrusted.example:8443/")));
     }
 
     @Test

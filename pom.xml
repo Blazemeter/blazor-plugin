@@ -6,7 +6,7 @@
 
     <groupId>com.blazemeter</groupId>
     <artifactId>jmeter-bzm-blazor</artifactId>
-    <version>0.4.0</version>
+    <version>0.4.1</version>
     <name>BlazeMeter Blazor Plugin for JMeter</name>
     <description>Record and replay Blazor Server circuits (SignalR blazorpack) from JMeter.</description>
     <url>https://github.com/Blazemeter</url>

@@ -70,10 +70,12 @@ import org.slf4j.LoggerFactory;
  * HTTP and the WebSocket are Jetty 12. HTTP/2 is offered first. TLS
  * negotiates with ALPN and falls back to HTTP/1.1, including the socket
  * when the server does not allow a WebSocket on HTTP/2. A certificate that
- * is not in the Java trust store is accepted for that session, which is how
- * a local development site replays. Clear-text has no ALPN, so a failed
+ * is not in the Java trust store is accepted, which is how a local
+ * development site replays; later circuits to that site skip the failed
+ * handshake and share one trust-all client. Clear-text has no ALPN, so a failed
  * HTTP/2 attempt is retried once as HTTP/1.1 and that authority stays on
- * HTTP/1.1. One shared client serves every direct
+ * HTTP/1.1. TLS does the same when the server ignores ALPN and answers the
+ * HTTP/2 attempt in HTTP/1.1. One shared client serves every direct
  * circuit; a session opened through a proxy gets its own client so other
  * threads are not sent through that proxy. Cookies stay on the session, so
  * virtual users do not share a jar.
@@ -86,8 +88,15 @@ public final class BlazorSession {
     private static final Logger LOG = LoggerFactory.getLogger(BlazorSession.class);
     private static final Object CLIENTS = new Object();
     private static volatile JettyStack sharedStack;
-    /** Authorities whose clear-text HTTP/2 attempt failed. */
+    /** Shared by direct circuits to sites whose certificate Java does not trust. */
+    private static volatile JettyStack sharedTrustingStack;
+    /** Authorities whose HTTP/2 attempt failed. */
     private static final ConcurrentHashMap<String, Boolean> HTTP1_ONLY = new ConcurrentHashMap<>();
+    /** Authorities whose certificate is not in the Java trust store. */
+    private static final ConcurrentHashMap<String, Boolean> UNTRUSTED = new ConcurrentHashMap<>();
+    private static final List<String> HTTP2_MISMATCH_CODES = List.of(
+            "frame_size_error", "protocol_error", "compression_error",
+            "http_1_1_required_error", "inadequate_security_error");
     private static final ConcurrentHashMap<String, String> SPOKEN = new ConcurrentHashMap<>();
 
     private final int timeoutMs;
@@ -120,8 +129,12 @@ public final class BlazorSession {
     public synchronized String open(String pageUrl) throws BlazorException {
         beginCall();
         try {
-            this.transport = JettyStack.open(proxy);
             URI requested = URI.create(pageUrl);
+            boolean untrusted = untrusted(requested);
+            if (untrusted) {
+                noteUntrusted(requested);
+            }
+            this.transport = JettyStack.open(proxy, untrusted);
             HttpResult home = get(requested, null);
             requireHttp(home, "page");
             PageDocument document = PageDocument.parse(home.finalUri, home.body);
@@ -524,7 +537,18 @@ public final class BlazorSession {
     private void noteUntrusted(URI uri) {
         String line = "The certificate for " + uri + " is not in the Java trust store; continuing anyway";
         log(line);
-        LOG.info(line);
+        if (rememberUntrusted(uri)) {
+            LOG.info(line);
+        }
+    }
+
+    /** True the first time an authority is recorded. */
+    static boolean rememberUntrusted(URI uri) {
+        return UNTRUSTED.putIfAbsent(authority(uri), Boolean.TRUE) == null;
+    }
+
+    static boolean untrusted(URI uri) {
+        return UNTRUSTED.containsKey(authority(uri));
     }
 
     private static boolean untrustedCertificate(Throwable failure) {
@@ -545,13 +569,33 @@ public final class BlazorSession {
         LOG.info(line);
     }
 
-    private static boolean canFallback(Request request, Exception failure) {
-        if (HttpScheme.isSecure(request.getScheme()) || interrupted(failure)) {
+    static boolean canFallback(Request request, Exception failure) {
+        if (interrupted(failure)) {
             return false;
         }
-        return !(request instanceof HttpRequest http)
-                || !http.isVersionExplicit()
-                || http.getVersion() != HttpVersion.HTTP_1_1;
+        if (request instanceof HttpRequest http
+                && http.isVersionExplicit()
+                && http.getVersion() == HttpVersion.HTTP_1_1) {
+            return false;
+        }
+        return !HttpScheme.isSecure(request.getScheme()) || http2Mismatch(failure);
+    }
+
+    /**
+     * Without an ALPN answer Jetty speaks HTTP/2, and an HTTP/1.1 reply is
+     * then read as a broken frame. Timeouts and refused connections are
+     * not a protocol mismatch, so they do not move the authority to HTTP/1.1.
+     */
+    private static boolean http2Mismatch(Throwable failure) {
+        for (Throwable cursor = failure; cursor != null && cursor != cursor.getCause(); cursor = cursor.getCause()) {
+            String message = cursor.getMessage() == null ? "" : cursor.getMessage().toLowerCase(Locale.ROOT);
+            for (String code : HTTP2_MISMATCH_CODES) {
+                if (message.startsWith(code)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean interrupted(Throwable failure) {
@@ -874,18 +918,12 @@ public final class BlazorSession {
             return trustServer;
         }
 
-        private static JettyStack open(InetSocketAddress proxy) throws Exception {
-            return open(proxy, false);
-        }
-
         private static JettyStack open(InetSocketAddress proxy, boolean trustServer) throws Exception {
-            if (proxy == null && !trustServer) {
-                return shared();
+            if (proxy == null) {
+                return trustServer ? sharedTrusting() : shared();
             }
             HttpClient http = newHttpClient(trustServer);
-            if (proxy != null) {
-                http.getProxyConfiguration().addProxy(new HttpProxy(proxy.getHostString(), proxy.getPort()));
-            }
+            http.getProxyConfiguration().addProxy(new HttpProxy(proxy.getHostString(), proxy.getPort()));
             return start(http, false, trustServer);
         }
 
@@ -899,6 +937,19 @@ public final class BlazorSession {
                     sharedStack = start(newHttpClient(false), true, false);
                 }
                 return sharedStack;
+            }
+        }
+
+        private static JettyStack sharedTrusting() throws Exception {
+            JettyStack existing = sharedTrustingStack;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (CLIENTS) {
+                if (sharedTrustingStack == null) {
+                    sharedTrustingStack = start(newHttpClient(true), true, true);
+                }
+                return sharedTrustingStack;
             }
         }
 
@@ -922,18 +973,17 @@ public final class BlazorSession {
             http2.setStreamIdleTimeout(120_000);
             http2.setConnectTimeout(10_000);
             // HTTP/2 first, then HTTP/1.1. On TLS, ALPN offers both and the
-            // server picks. A WebSocket that the server rejects on HTTP/2 is
-            // opened again as HTTP/1.1. Page requests stay on HTTP/2.
-            // Clear-text cannot negotiate, so the first attempt is h2c.
-            // After that attempt fails, later requests to the authority are
-            // pinned to HTTP/1.1.
+            // server picks; a server that does not answer ALPN gets HTTP/2.
+            // A WebSocket that the server rejects on HTTP/2 is opened again
+            // as HTTP/1.1. Clear-text cannot negotiate, so the first attempt
+            // is h2c. After a failed HTTP/2 attempt, later requests to the
+            // authority are pinned to HTTP/1.1.
             HttpClientTransportDynamic transport = new HttpClientTransportDynamic(connector,
                     new ClientConnectionFactoryOverHTTP2.HTTP2(http2),
                     HttpClientConnectionFactory.HTTP11) {
                 @Override
                 public Origin newOrigin(Request request) {
-                    if (!HttpScheme.isSecure(request.getScheme())
-                            && request instanceof HttpRequest http
+                    if (request instanceof HttpRequest http
                             && !http.isVersionExplicit()
                             && http1Only(request.getURI())) {
                         request.version(HttpVersion.HTTP_1_1);

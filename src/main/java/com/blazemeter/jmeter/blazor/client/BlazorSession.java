@@ -73,7 +73,8 @@ import org.slf4j.LoggerFactory;
  * is not in the Java trust store is accepted for that session, which is how
  * a local development site replays. Clear-text has no ALPN, so a failed
  * HTTP/2 attempt is retried once as HTTP/1.1 and that authority stays on
- * HTTP/1.1. One shared client serves every direct
+ * HTTP/1.1. TLS does the same when the server ignores ALPN and answers the
+ * HTTP/2 attempt in HTTP/1.1. One shared client serves every direct
  * circuit; a session opened through a proxy gets its own client so other
  * threads are not sent through that proxy. Cookies stay on the session, so
  * virtual users do not share a jar.
@@ -86,8 +87,11 @@ public final class BlazorSession {
     private static final Logger LOG = LoggerFactory.getLogger(BlazorSession.class);
     private static final Object CLIENTS = new Object();
     private static volatile JettyStack sharedStack;
-    /** Authorities whose clear-text HTTP/2 attempt failed. */
+    /** Authorities whose HTTP/2 attempt failed. */
     private static final ConcurrentHashMap<String, Boolean> HTTP1_ONLY = new ConcurrentHashMap<>();
+    private static final List<String> HTTP2_MISMATCH_CODES = List.of(
+            "frame_size_error", "protocol_error", "compression_error",
+            "http_1_1_required_error", "inadequate_security_error");
     private static final ConcurrentHashMap<String, String> SPOKEN = new ConcurrentHashMap<>();
 
     private final int timeoutMs;
@@ -545,13 +549,33 @@ public final class BlazorSession {
         LOG.info(line);
     }
 
-    private static boolean canFallback(Request request, Exception failure) {
-        if (HttpScheme.isSecure(request.getScheme()) || interrupted(failure)) {
+    static boolean canFallback(Request request, Exception failure) {
+        if (interrupted(failure)) {
             return false;
         }
-        return !(request instanceof HttpRequest http)
-                || !http.isVersionExplicit()
-                || http.getVersion() != HttpVersion.HTTP_1_1;
+        if (request instanceof HttpRequest http
+                && http.isVersionExplicit()
+                && http.getVersion() == HttpVersion.HTTP_1_1) {
+            return false;
+        }
+        return !HttpScheme.isSecure(request.getScheme()) || http2Mismatch(failure);
+    }
+
+    /**
+     * Without an ALPN answer Jetty speaks HTTP/2, and an HTTP/1.1 reply is
+     * then read as a broken frame. Timeouts and refused connections are
+     * not a protocol mismatch, so they do not move the authority to HTTP/1.1.
+     */
+    private static boolean http2Mismatch(Throwable failure) {
+        for (Throwable cursor = failure; cursor != null && cursor != cursor.getCause(); cursor = cursor.getCause()) {
+            String message = cursor.getMessage() == null ? "" : cursor.getMessage().toLowerCase(Locale.ROOT);
+            for (String code : HTTP2_MISMATCH_CODES) {
+                if (message.startsWith(code)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean interrupted(Throwable failure) {
@@ -922,18 +946,17 @@ public final class BlazorSession {
             http2.setStreamIdleTimeout(120_000);
             http2.setConnectTimeout(10_000);
             // HTTP/2 first, then HTTP/1.1. On TLS, ALPN offers both and the
-            // server picks. A WebSocket that the server rejects on HTTP/2 is
-            // opened again as HTTP/1.1. Page requests stay on HTTP/2.
-            // Clear-text cannot negotiate, so the first attempt is h2c.
-            // After that attempt fails, later requests to the authority are
-            // pinned to HTTP/1.1.
+            // server picks; a server that does not answer ALPN gets HTTP/2.
+            // A WebSocket that the server rejects on HTTP/2 is opened again
+            // as HTTP/1.1. Clear-text cannot negotiate, so the first attempt
+            // is h2c. After a failed HTTP/2 attempt, later requests to the
+            // authority are pinned to HTTP/1.1.
             HttpClientTransportDynamic transport = new HttpClientTransportDynamic(connector,
                     new ClientConnectionFactoryOverHTTP2.HTTP2(http2),
                     HttpClientConnectionFactory.HTTP11) {
                 @Override
                 public Origin newOrigin(Request request) {
-                    if (!HttpScheme.isSecure(request.getScheme())
-                            && request instanceof HttpRequest http
+                    if (request instanceof HttpRequest http
                             && !http.isVersionExplicit()
                             && http1Only(request.getURI())) {
                         request.version(HttpVersion.HTTP_1_1);

@@ -97,6 +97,8 @@ public final class BlazorSession {
     private static final ConcurrentHashMap<String, Boolean> HTTP1_ONLY = new ConcurrentHashMap<>();
     /** Authorities whose certificate is not in the Java trust store. */
     private static final ConcurrentHashMap<String, Boolean> UNTRUSTED = new ConcurrentHashMap<>();
+    /** Authorities whose page load was redirected to a sign-in page on another host. */
+    private static final ConcurrentHashMap<String, Boolean> SIGN_IN = new ConcurrentHashMap<>();
     private static final List<String> HTTP2_MISMATCH_CODES = List.of(
             "frame_size_error", "protocol_error", "compression_error",
             "http_1_1_required_error", "inadequate_security_error");
@@ -159,6 +161,7 @@ public final class BlazorSession {
             pageUri = document.location();
             log("GET " + home.finalUri + " -> " + home.status + " " + home.version
                     + ", server roots " + document.serverMarkers().size());
+            requireBlazorPage(requested, home.finalUri, document);
             try {
                 get(URI.create(baseUri).resolve("_blazor/initializers"), null);
             } catch (Exception ex) {
@@ -816,6 +819,26 @@ public final class BlazorSession {
             }
         }
         return page.body;
+    }
+
+    /**
+     * A site behind single sign-on answers a page load without its cookie by
+     * redirecting to the identity provider, whose page has no Blazor roots.
+     * A redirect to another origin that still serves Blazor, such as HTTP to
+     * HTTPS, is followed.
+     */
+    private void requireBlazorPage(URI requested, URI landed, PageDocument document) throws BlazorException {
+        if (!document.serverMarkers().isEmpty() || authority(landed).equals(authority(requested))) {
+            return;
+        }
+        String signIn = landed.getScheme() + "://" + landed.getRawAuthority()
+                + (landed.getRawPath() == null ? "" : landed.getRawPath());
+        String message = "Connect was redirected to sign-in at " + signIn
+                + ". Replay does not send the recorded browser's sign-in cookies.";
+        if (SIGN_IN.putIfAbsent(authority(requested), Boolean.TRUE) == null) {
+            LOG.warn("{} (requested {})", message, requested);
+        }
+        throw failure(message);
     }
 
     private void requireHttp(HttpResult result, String what) throws BlazorException {

@@ -55,6 +55,7 @@ import org.eclipse.jetty.io.ClientConnector;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.util.thread.QueuedThreadPool;
+import org.eclipse.jetty.util.thread.ScheduledExecutorScheduler;
 import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.StatusCode;
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
@@ -1067,6 +1068,8 @@ public final class BlazorSession {
             HttpClient http = new HttpClient(transport);
             http.setName("blazor-http");
             http.setExecutor(executor);
+            // Shared clients live as long as the JVM; non-daemon threads would keep jmeter -n running after the test.
+            http.setScheduler(new ScheduledExecutorScheduler("blazor-http-scheduler", true));
             http.setConnectTimeout(10_000);
             http.setIdleTimeout(120_000);
             http.setFollowRedirects(true);
@@ -1080,6 +1083,9 @@ public final class BlazorSession {
 
         private static JettyStack start(HttpClient http, boolean sharedClient, boolean trustServer) throws Exception {
             WebSocketClient sockets = new WebSocketClient(http);
+            for (QueuedThreadPool pool : sockets.getContainedBeans(QueuedThreadPool.class)) {
+                pool.setDaemon(true);
+            }
             sockets.setMaxBinaryMessageSize(MAX_BODY);
             sockets.setMaxTextMessageSize(1024 * 1024);
             sockets.setIdleTimeout(Duration.ofSeconds(120));

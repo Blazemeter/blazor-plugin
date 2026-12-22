@@ -59,7 +59,17 @@ When the page that opened the circuit was reached through redirects, Connect is 
 
 A test login such as `GET /FakeLogin?additionalClaims=roles|App.Admin -> 302 Set-Cookie -> GET /` is therefore recorded as `Connect ${SERVER_1}/FakeLogin?additionalClaims=roles|App.Admin`. A plain `/ -> /home` redirect, an identity provider on another host, or a form-post callback such as `POST /signin-oidc` leaves Connect on the page itself, as before. On replay Connect follows the redirects itself and sends each cookie on the next hop, on negotiate, and on the circuit WebSocket. Cookies are kept per host.
 
-Interactive sign-in (Microsoft Entra ID with MFA, for example) cannot be replayed. The application needs a test-only sign-in that a single `GET` can complete.
+### Logins with credentials (HTTP Cookie Manager)
+
+A login that posts a user name and password, sends JSON, or needs an anti-forgery token belongs to JMeter's HTTP samplers, not to the Blazor recorder. Put an **HTTP Cookie Manager** in the thread group (or the test plan) and the Blazor samplers use it as their cookie store:
+
+1. HTTP Request samplers perform the login: for example `GET /Account/Login`, extract `__RequestVerificationToken` with a Regular Expression or CSS Selector Extractor, then `POST /Account/Login` with `username=${USER}`, `password=${PASS}` from a CSV Data Set Config. Record them with the HTTP(S) Test Script Recorder or write them by hand.
+2. **Blazor Connect** sends the manager's cookies with the page, negotiate, and the circuit WebSocket. The transcript lists the cookie names it found (`Cookies from the HTTP Cookie Manager: .AspNetCore.Cookies`), never their values.
+3. Cookies the app sets during Connect or Navigate are written back to the manager, so later HTTP samplers (an API call, logout) share the session.
+
+Domain, path, secure, expiry, and **Clear cookies each iteration** follow the Cookie Manager's own rules. Without a Cookie Manager, each circuit keeps its own cookies per host, as before. The HTTP(S) Test Script Recorder and the Blazor Recorder both default to port `8888`; record the login and the Blazor steps one after the other, or move one recorder to another port.
+
+Interactive sign-in (Microsoft Entra ID with MFA, for example) cannot be replayed. The application needs a test-only sign-in: a single `GET` (recorded automatically, see above) or a login that HTTP samplers can perform.
 
 `examples/harbor.jmx` is a hand-written plan for the Harbor app at `http://192.168.1.101:5000/`: connect, open Market, open Studio, disconnect. Add a listener if you want the transcript in the GUI; the file already includes a View Results Tree.
 

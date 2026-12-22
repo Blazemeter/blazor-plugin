@@ -107,6 +107,7 @@ public final class BlazorSession {
     private final StringBuilder transcript = new StringBuilder();
     /** Cookies by host, in the order the server set them. */
     private final Map<String, LinkedHashMap<String, String>> cookies = new HashMap<>();
+    private volatile CookieJar sharedCookies;
     private final LinkedBlockingQueue<Incoming> incoming = new LinkedBlockingQueue<>();
     private final AtomicReference<CircuitEndpoint> currentSocket = new AtomicReference<>();
     private final LinkedHashMap<String, ActiveRoot> roots = new LinkedHashMap<>();
@@ -130,10 +131,21 @@ public final class BlazorSession {
         this.proxy = proxy;
     }
 
+    /**
+     * Uses {@code jar} instead of the session's own cookies from now on, or
+     * the session's own cookies again when {@code jar} is null.
+     */
+    public void useCookies(CookieJar jar) {
+        this.sharedCookies = jar;
+    }
+
     public synchronized String open(String pageUrl) throws BlazorException {
         beginCall();
         try {
             URI requested = Urls.parse(pageUrl);
+            if (sharedCookies != null) {
+                log("Cookies from the HTTP Cookie Manager: " + cookieNames(cookieHeader(requested)));
+            }
             boolean untrusted = untrusted(requested);
             if (untrusted) {
                 noteUntrusted(requested);
@@ -663,9 +675,15 @@ public final class BlazorSession {
 
     private List<String> remember(URI uri, HttpFields headers) {
         List<String> names = new ArrayList<>();
+        CookieJar shared = sharedCookies;
         LinkedHashMap<String, String> jar = cookies.computeIfAbsent(cookieHost(uri), host -> new LinkedHashMap<>());
         for (HttpField field : headers) {
             if (field.getHeader() != HttpHeader.SET_COOKIE) {
+                continue;
+            }
+            if (shared != null) {
+                shared.store(uri, field.getValue());
+                names.add(field.getValue().split("=", 2)[0].trim());
                 continue;
             }
             String[] parts = field.getValue().split(";", 2);
@@ -712,6 +730,10 @@ public final class BlazorSession {
     }
 
     private String cookieHeader(URI uri) {
+        CookieJar shared = sharedCookies;
+        if (shared != null) {
+            return shared.header(uri);
+        }
         LinkedHashMap<String, String> jar = cookies.get(cookieHost(uri));
         if (jar == null || jar.isEmpty()) {
             return "";
@@ -719,6 +741,17 @@ public final class BlazorSession {
         List<String> pairs = new ArrayList<>();
         jar.forEach((name, value) -> pairs.add(name + "=" + value));
         return String.join("; ", pairs);
+    }
+
+    private static String cookieNames(String header) {
+        List<String> names = new ArrayList<>();
+        for (String pair : header.split(";")) {
+            String name = pair.split("=", 2)[0].trim();
+            if (!name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return names.isEmpty() ? "none" : String.join(", ", names);
     }
 
     private static String cookieHost(URI uri) {

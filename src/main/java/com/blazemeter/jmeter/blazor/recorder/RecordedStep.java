@@ -87,7 +87,7 @@ public final class RecordedStep {
 
     private static String path(String url) {
         try {
-            String path = java.net.URI.create(url).getRawPath();
+            String path = com.blazemeter.jmeter.blazor.protocol.Urls.parse(url).getRawPath();
             if (path == null || path.isEmpty()) {
                 return "/";
             }

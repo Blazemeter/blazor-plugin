@@ -48,6 +48,19 @@ Blazor often sends one WebSocket message per keystroke (`D`, `De`, `Dem`, `Demo`
 - Put `${username}`, a CSV column, or Blaze Data into the **Value** field. JMeter resolves it before the sampler runs.
 - On replay, **Type** expands the *resolved* value into progressive frames (length can differ from what was recorded). The parent sample stays one row; each frame is a **sub-result**.
 
+### Sign-in shortcuts
+
+Plain HTTP traffic is forwarded but never becomes a sampler. The recorder only looks at the browser's top-level page loads (`Sec-Fetch-Mode: navigate`, or an HTML `Accept` without enhanced navigation) to decide where **Connect** starts. Resources, fetch/XHR calls, and enhanced navigation are ignored.
+
+When the page that opened the circuit was reached through redirects, Connect is recorded at the first URL of that chain only if:
+
+- every hop is a `GET` on the page's own scheme, host, and port, and
+- at least one redirect response set a cookie.
+
+A test login such as `GET /FakeLogin?additionalClaims=roles|App.Admin -> 302 Set-Cookie -> GET /` is therefore recorded as `Connect ${SERVER_1}/FakeLogin?additionalClaims=roles|App.Admin`. A plain `/ -> /home` redirect, an identity provider on another host, or a form-post callback such as `POST /signin-oidc` leaves Connect on the page itself, as before. On replay Connect follows the redirects itself and sends each cookie on the next hop, on negotiate, and on the circuit WebSocket. Cookies are kept per host.
+
+Interactive sign-in (Microsoft Entra ID with MFA, for example) cannot be replayed. The application needs a test-only sign-in that a single `GET` can complete.
+
 `examples/harbor.jmx` is a hand-written plan for the Harbor app at `http://192.168.1.101:5000/`: connect, open Market, open Studio, disconnect. Add a listener if you want the transcript in the GUI; the file already includes a View Results Tree.
 
 ## Sampler fields

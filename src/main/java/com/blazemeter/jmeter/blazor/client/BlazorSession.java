@@ -4,6 +4,7 @@ import com.blazemeter.jmeter.blazor.protocol.BlazorPack;
 import com.blazemeter.jmeter.blazor.protocol.Json;
 import com.blazemeter.jmeter.blazor.protocol.PageDocument;
 import com.blazemeter.jmeter.blazor.protocol.PageDocument.Marker;
+import com.blazemeter.jmeter.blazor.protocol.Urls;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -14,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -98,11 +100,13 @@ public final class BlazorSession {
             "frame_size_error", "protocol_error", "compression_error",
             "http_1_1_required_error", "inadequate_security_error");
     private static final ConcurrentHashMap<String, String> SPOKEN = new ConcurrentHashMap<>();
+    private static final int MAX_REDIRECTS = 10;
 
     private final int timeoutMs;
     private final InetSocketAddress proxy;
     private final StringBuilder transcript = new StringBuilder();
-    private final List<String> cookies = new ArrayList<>();
+    /** Cookies by host, in the order the server set them. */
+    private final Map<String, LinkedHashMap<String, String>> cookies = new HashMap<>();
     private final LinkedBlockingQueue<Incoming> incoming = new LinkedBlockingQueue<>();
     private final AtomicReference<CircuitEndpoint> currentSocket = new AtomicReference<>();
     private final LinkedHashMap<String, ActiveRoot> roots = new LinkedHashMap<>();
@@ -129,7 +133,7 @@ public final class BlazorSession {
     public synchronized String open(String pageUrl) throws BlazorException {
         beginCall();
         try {
-            URI requested = URI.create(pageUrl);
+            URI requested = Urls.parse(pageUrl);
             boolean untrusted = untrusted(requested);
             if (untrusted) {
                 noteUntrusted(requested);
@@ -315,7 +319,7 @@ public final class BlazorSession {
         if (http1) {
             upgrade.setHttpVersion(HttpVersion.HTTP_1_1.asString());
         }
-        String cookie = cookieHeader();
+        String cookie = cookieHeader(webSocketUri);
         if (!cookie.isEmpty()) {
             upgrade.setHeader("Cookie", cookie);
         }
@@ -481,14 +485,29 @@ public final class BlazorSession {
         }
     }
 
+    /**
+     * Redirects are followed here rather than by Jetty, so a cookie set on a
+     * redirect (a sign-in shortcut such as {@code /FakeLogin -> 302 /}) is
+     * sent on the next hop.
+     */
     private HttpResult get(URI uri, String accept) throws Exception {
-        return exchange(() -> {
-            Request request = request(uri).method(HttpMethod.GET);
-            if (accept != null) {
-                request.headers(headers -> headers.put(HttpHeader.ACCEPT, accept));
+        URI target = uri;
+        for (int hop = 0; ; hop++) {
+            URI current = target;
+            HttpResult result = exchange(() -> {
+                Request request = request(current).method(HttpMethod.GET).followRedirects(false);
+                if (accept != null) {
+                    request.headers(headers -> headers.put(HttpHeader.ACCEPT, accept));
+                }
+                return request;
+            });
+            if (!result.isRedirect() || hop >= MAX_REDIRECTS) {
+                return result;
             }
-            return request;
-        });
+            target = current.resolve(Urls.parse(result.location));
+            log("GET " + current + " -> " + result.status + " " + target
+                    + (result.setCookies.isEmpty() ? "" : ", sets cookie " + String.join(", ", result.setCookies)));
+        }
     }
 
     private HttpResult post(URI uri) throws Exception {
@@ -520,7 +539,7 @@ public final class BlazorSession {
         request.onResponseBegin(response -> landed.set(response.getRequest().getURI()));
         ContentResponse response = new CompletableResponseListener(request, MAX_BODY).send()
                 .get(timeoutMs, TimeUnit.MILLISECONDS);
-        remember(response.getHeaders());
+        List<String> setCookies = remember(response.getRequest().getURI(), response.getHeaders());
         URI finalUri = landed.get() == null ? response.getRequest().getURI() : landed.get();
         byte[] content = response.getContent() == null ? new byte[0] : response.getContent();
         if (header(response.getHeaders(), HttpHeader.CONTENT_ENCODING).toLowerCase(Locale.ROOT).contains("gzip")) {
@@ -531,7 +550,8 @@ public final class BlazorSession {
             LOG.info("{} responded {}", authority(finalUri), version);
         }
         return new HttpResult(response.getStatus(), finalUri, new String(content, StandardCharsets.UTF_8),
-                header(response.getHeaders(), "ssr-framing"), version);
+                header(response.getHeaders(), "ssr-framing"), version, header(response.getHeaders(), HttpHeader.LOCATION),
+                setCookies);
     }
 
     private void noteUntrusted(URI uri) {
@@ -634,27 +654,37 @@ public final class BlazorSession {
                 .timeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .followRedirects(true)
                 .headers(headers -> headers.put(HttpHeader.ACCEPT_ENCODING, "identity"));
-        String cookie = cookieHeader();
+        String cookie = cookieHeader(uri);
         if (!cookie.isEmpty()) {
             request.headers(headers -> headers.put(HttpHeader.COOKIE, cookie));
         }
         return request;
     }
 
-    private void remember(HttpFields headers) {
+    private List<String> remember(URI uri, HttpFields headers) {
+        List<String> names = new ArrayList<>();
+        LinkedHashMap<String, String> jar = cookies.computeIfAbsent(cookieHost(uri), host -> new LinkedHashMap<>());
         for (HttpField field : headers) {
             if (field.getHeader() != HttpHeader.SET_COOKIE) {
                 continue;
             }
-            String pair = field.getValue().split(";", 2)[0].trim();
+            String[] parts = field.getValue().split(";", 2);
+            String pair = parts[0].trim();
             int equals = pair.indexOf('=');
             if (equals <= 0) {
                 continue;
             }
-            String name = pair.substring(0, equals);
-            cookies.removeIf(existing -> existing.startsWith(name + "="));
-            cookies.add(pair);
+            String name = pair.substring(0, equals).trim();
+            String value = pair.substring(equals + 1).trim();
+            boolean expired = parts.length > 1 && parts[1].toLowerCase(Locale.ROOT).replace(" ", "").contains("max-age=0");
+            if (value.isEmpty() || expired) {
+                jar.remove(name);
+            } else {
+                jar.put(name, value);
+            }
+            names.add(name);
         }
+        return names;
     }
 
     private static String header(HttpFields headers, HttpHeader name) {
@@ -681,8 +711,18 @@ public final class BlazorSession {
         }
     }
 
-    private String cookieHeader() {
-        return String.join("; ", cookies);
+    private String cookieHeader(URI uri) {
+        LinkedHashMap<String, String> jar = cookies.get(cookieHost(uri));
+        if (jar == null || jar.isEmpty()) {
+            return "";
+        }
+        List<String> pairs = new ArrayList<>();
+        jar.forEach((name, value) -> pairs.add(name + "=" + value));
+        return String.join("; ", pairs);
+    }
+
+    private static String cookieHost(URI uri) {
+        return uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
     }
 
     private String connectionToken(String body) throws BlazorException {
@@ -713,12 +753,12 @@ public final class BlazorSession {
     }
 
     private URI resolve(String location) {
-        URI target = URI.create(location);
+        URI target = Urls.parse(location);
         if (target.isAbsolute()) {
             return target;
         }
         String base = pageUri.isEmpty() ? baseUri : pageUri;
-        return URI.create(base).resolve(location);
+        return URI.create(base).resolve(target);
     }
 
     private static String unframe(HttpResult page) {
@@ -1057,13 +1097,23 @@ public final class BlazorSession {
         private final String body;
         private final String framing;
         private final String version;
+        private final String location;
+        private final List<String> setCookies;
 
-        private HttpResult(int status, URI finalUri, String body, String framing, String version) {
+        private HttpResult(int status, URI finalUri, String body, String framing, String version, String location,
+                List<String> setCookies) {
             this.status = status;
             this.finalUri = finalUri;
             this.body = body;
             this.framing = framing == null ? "" : framing;
             this.version = version == null ? "" : version;
+            this.location = location == null ? "" : location;
+            this.setCookies = setCookies;
+        }
+
+        private boolean isRedirect() {
+            return (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                    && !location.isEmpty();
         }
     }
 

@@ -3,6 +3,7 @@ package com.blazemeter.jmeter.blazor.recorder;
 import com.blazemeter.jmeter.blazor.protocol.BlazorPack;
 import com.blazemeter.jmeter.blazor.protocol.DispatchEvent;
 import com.blazemeter.jmeter.blazor.protocol.Json;
+import com.blazemeter.jmeter.blazor.protocol.Urls;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -58,6 +59,7 @@ public final class RecordingProxy {
     private String circuitPage;
     private boolean circuitOpen;
     private final InputEventBuffer inputBuffer = new InputEventBuffer(this::emitBufferedStep);
+    private final LoginRedirect login = new LoginRedirect();
 
     public synchronized void start(int port) throws IOException {
         if (server != null) {
@@ -307,7 +309,7 @@ public final class RecordingProxy {
             return;
         }
         String target = absoluteTarget(parts[1], headers);
-        URI uri = URI.create(target);
+        URI uri = Urls.parse(target);
         byte[] requestBody = readBody(in, headers);
         Socket tcp = new Socket();
         tcp.connect(new InetSocketAddress(uri.getHost(), portOf(uri)), 15_000);
@@ -330,7 +332,7 @@ public final class RecordingProxy {
                     return;
                 }
                 byte[] responseBody = copyBody(originIn, out, responseHeaders);
-                notePage(headers, uri, status, responseHeaders, responseBody);
+                noteDocument(parts[0], target, headers, uri, status, responseHeaders, responseBody);
             } finally {
                 active.remove(origin);
             }
@@ -352,7 +354,12 @@ public final class RecordingProxy {
                 steps.add(end);
                 added.add(end);
             }
-            RecordedStep connect = RecordedStep.connect(page);
+            String entry = login.entryFor(page);
+            if (!entry.equals(page)) {
+                seenRequests.add("Connect starts at " + entry + " because its redirect set "
+                        + String.join(", ", login.cookiesFor(page)));
+            }
+            RecordedStep connect = RecordedStep.connect(entry);
             steps.add(connect);
             added.add(connect);
             circuitOpen = true;
@@ -368,26 +375,32 @@ public final class RecordingProxy {
         }
     }
 
-    private void notePage(List<String> requestHeaders, URI uri, String status,
+    private void noteDocument(String method, String url, List<String> requestHeaders, URI uri, String status,
             List<String> responseHeaders, byte[] body) {
+        boolean blazorPage = isBlazorPage(requestHeaders, status, responseHeaders, body);
+        login.observe(method, url, requestHeaders, status, responseHeaders, blazorPage);
+        if (blazorPage) {
+            synchronized (this) {
+                lastFullPage = uri.toString();
+            }
+        }
+    }
+
+    private static boolean isBlazorPage(List<String> requestHeaders, String status, List<String> responseHeaders,
+            byte[] body) {
         if (status == null || !status.contains(" 200 ")) {
-            return;
+            return false;
         }
         String type = header(responseHeaders, "Content-Type");
         if (type == null || !type.toLowerCase(Locale.ROOT).contains("text/html") || body == null) {
-            return;
+            return false;
         }
         String text = new String(body, StandardCharsets.UTF_8);
         if (!text.contains("<!--Blazor") && !text.contains("blazor.web")) {
-            return;
+            return false;
         }
         String accept = header(requestHeaders, "Accept");
-        if (accept != null && accept.contains("blazor-enhanced-nav")) {
-            return;
-        }
-        synchronized (this) {
-            lastFullPage = uri.toString();
-        }
+        return accept == null || !accept.contains("blazor-enhanced-nav");
     }
 
     private void splice(Socket client, Socket origin) throws IOException {
@@ -785,7 +798,8 @@ public final class RecordingProxy {
         if (parts.length < 2) {
             return;
         }
-        URI uri = tunnelUri(parts[1], hostPort, scheme);
+        String target = tunnelTarget(parts[1], hostPort, scheme);
+        URI uri = Urls.parse(target);
         byte[] body = readBody(clientIn, headers);
         writeOriginRequest(origin.getOutputStream(), parts[0], uri, headers, body);
         String status = readLine(origin.getInputStream());
@@ -799,12 +813,12 @@ public final class RecordingProxy {
             return;
         }
         byte[] responseBody = copyBody(origin.getInputStream(), clientOut, responseHeaders);
-        notePage(headers, uri, status, responseHeaders, responseBody);
+        noteDocument(parts[0], target, headers, uri, status, responseHeaders, responseBody);
     }
 
-    private static URI tunnelUri(String path, String hostPort, String scheme) {
+    private static String tunnelTarget(String path, String hostPort, String scheme) {
         if (path.startsWith("http://") || path.startsWith("https://")) {
-            return URI.create(path);
+            return path;
         }
         String authority = hostPort;
         if ("https".equals(scheme) && authority.endsWith(":443")) {
@@ -812,7 +826,7 @@ public final class RecordingProxy {
         } else if ("http".equals(scheme) && authority.endsWith(":80")) {
             authority = authority.substring(0, authority.length() - 3);
         }
-        return URI.create(scheme + "://" + authority + (path.startsWith("/") ? path : "/" + path));
+        return scheme + "://" + authority + (path.startsWith("/") ? path : "/" + path);
     }
 
     private void seen(String line) {
@@ -1020,7 +1034,7 @@ public final class RecordingProxy {
             return "";
         }
         try {
-            URI uri = URI.create(url);
+            URI uri = Urls.parse(url);
             String path = uri.getRawPath();
             if (path == null || path.isEmpty()) {
                 path = "/";

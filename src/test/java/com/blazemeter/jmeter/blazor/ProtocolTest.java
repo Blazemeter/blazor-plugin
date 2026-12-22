@@ -103,6 +103,24 @@ class ProtocolTest {
     }
 
     @Test
+    void messageOf123BytesIsRecordedAlthoughItStartsLikeJson() {
+        byte[] submit = java.util.Base64.getDecoder().decode("e5UBgMC3QmVnaW5JbnZva2VEb3ROZXRGcm9tSlOVoTPAskRpc3BhdGNo"
+                + "RXZlbnRBc3luYwHZRVt7ImV2ZW50SGFuZGxlcklkIjoxMywiZXZlbnROYW1lIjoic3VibWl0IiwiZXZlbnRGaWVsZEluZm8iOm51"
+                + "bGx9LHt9XQ==");
+        assertEquals('{', submit[0]);
+        List<RecordedStep> steps = RecordingProxy.userSteps(submit, "http://app/users");
+        assertEquals(1, steps.size(), steps.toString());
+        assertEquals(RecordedStep.Kind.INVOKE, steps.get(0).kind());
+        assertTrue(steps.get(0).arguments().contains("submit"), steps.get(0).arguments());
+    }
+
+    @Test
+    void jsonHandshakeIsNotAStep() {
+        byte[] handshake = "{\"protocol\":\"blazorpack\",\"version\":1}\u001e".getBytes(StandardCharsets.UTF_8);
+        assertTrue(RecordingProxy.userSteps(handshake, "http://app/").isEmpty());
+    }
+
+    @Test
     void firefoxDeflateOfferIsStrippedAndTheNavigationIsRecorded() throws Exception {
         try (ServerSocket origin = new ServerSocket(0)) {
             origin.setSoTimeout(4000);

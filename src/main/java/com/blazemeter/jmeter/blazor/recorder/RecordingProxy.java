@@ -174,9 +174,10 @@ public final class RecordingProxy {
     }
 
     public static List<RecordedStep> userSteps(byte[] payload, String currentPage, InputEventBuffer buffer) {
-        if (payload == null || payload.length == 0 || payload[0] == '{') {
+        if (payload == null || payload.length == 0) {
             return List.of();
         }
+        // A 123-byte message starts with the length prefix 0x7B ('{'); the JSON handshake is told apart by not decoding.
         List<List<Object>> messages;
         try {
             messages = BlazorPack.decode(payload);

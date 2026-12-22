@@ -398,11 +398,17 @@ public final class BlazorSession {
         if (message.data == null) {
             return false;
         }
-        if (message.data.length > 0 && message.data[0] == '{') {
-            log("<- " + new String(message.data, StandardCharsets.UTF_8).replace('\u001e', ' ').trim());
-            return false;
+        List<List<Object>> messages;
+        try {
+            messages = BlazorPack.decode(message.data);
+        } catch (IllegalArgumentException ex) {
+            // A 123-byte message starts with the length prefix 0x7B ('{'), so only what does not decode is JSON.
+            if (message.data.length > 0 && message.data[0] == '{') {
+                log("<- " + new String(message.data, StandardCharsets.UTF_8).replace('\u001e', ' ').trim());
+                return false;
+            }
+            throw ex;
         }
-        List<List<Object>> messages = BlazorPack.decode(message.data);
         boolean completed = false;
         for (List<Object> hub : messages) {
             log(BlazorPack.summarize(hub));
@@ -432,6 +438,9 @@ public final class BlazorSession {
         List<Object> arguments = BlazorPack.arguments(hub);
         if ("JS.Error".equals(target)) {
             throw failure(errorText(arguments));
+        }
+        if ("JS.EndInvokeDotNet".equals(target) && arguments.size() > 1 && Boolean.FALSE.equals(arguments.get(1))) {
+            throw failure("Server could not run the dispatched call: " + (arguments.size() > 2 ? arguments.get(2) : ""));
         }
         if ("JS.RenderBatch".equals(target) && !arguments.isEmpty() && arguments.get(0) instanceof Number number) {
             long renderId = number.longValue();

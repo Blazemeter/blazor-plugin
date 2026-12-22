@@ -42,6 +42,7 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
     public static final String EVENT_HANDLER_ID = "BlazorSampler.eventHandlerId";
     public static final String COMPONENT_ID = "BlazorSampler.componentId";
     public static final String EVENT_TYPES = "BlazorSampler.eventTypes";
+    public static final String DOT_NET_OBJECT_ID = "BlazorSampler.dotNetObjectId";
 
     public static final String CONNECT = "Connect";
     public static final String NAVIGATE = "Navigate";
@@ -141,6 +142,14 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
         return getPropertyAsString(EVENT_TYPES, "change");
     }
 
+    public void setDotNetObjectId(String dotNetObjectId) {
+        setProperty(DOT_NET_OBJECT_ID, dotNetObjectId);
+    }
+
+    public String getDotNetObjectId() {
+        return getPropertyAsString(DOT_NET_OBJECT_ID, "0");
+    }
+
     /** Same hook {@code HTTPSamplerBase} uses: JMeter offers each config element in scope before a sample. */
     @Override
     public void addTestElement(TestElement element) {
@@ -199,7 +208,8 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
                 getInputValue(),
                 parseLong(getEventHandlerId(), 0L),
                 parseOptionalLong(getComponentId()),
-                getEventTypes());
+                getEventTypes(),
+                parseLong(getDotNetObjectId(), 0L));
         BlazorSession circuit = session();
         List<String> transcripts = new ArrayList<>();
         boolean ok = true;

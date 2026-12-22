@@ -168,6 +168,11 @@ public final class DispatchEvent {
         return hubArguments;
     }
 
+    /** Renderer object the browser dispatched to; 0 for the older static call. */
+    public long dotNetObjectId() {
+        return hubArguments.size() > 3 && hubArguments.get(3) instanceof Number number ? number.longValue() : 0L;
+    }
+
     /**
      * Builds the double-encoded argsJson Blazor expects for one progressive frame.
      */
@@ -189,11 +194,19 @@ public final class DispatchEvent {
     }
 
     public static List<Object> hubArgumentsFor(String argsJson) {
+        return hubArgumentsFor(argsJson, 0L);
+    }
+
+    /**
+     * .NET 8 dispatches events to the renderer's interop object ({@code dotNetObjectId} 1) with a null
+     * assembly name; an empty assembly with object 0 makes the server reject the call.
+     */
+    public static List<Object> hubArgumentsFor(String argsJson, long dotNetObjectId) {
         List<Object> arguments = new ArrayList<>(5);
         arguments.add("");
-        arguments.add("");
+        arguments.add(dotNetObjectId > 0 ? null : "");
         arguments.add(DISPATCH);
-        arguments.add(0L);
+        arguments.add(dotNetObjectId > 0 ? dotNetObjectId : 0L);
         arguments.add(argsJson == null ? "[]" : argsJson);
         return arguments;
     }

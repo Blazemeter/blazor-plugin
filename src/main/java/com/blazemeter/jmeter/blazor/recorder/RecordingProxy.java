@@ -230,7 +230,7 @@ public final class RecordingProxy {
             return;
         }
         steps.add(RecordedStep.type(event.valueAsString(), event.eventHandlerId(), event.componentId(),
-                event.eventName()));
+                event.eventName(), event.dotNetObjectId()));
     }
 
     private static void flushBuffer(List<RecordedStep> steps, InputEventBuffer buffer) {

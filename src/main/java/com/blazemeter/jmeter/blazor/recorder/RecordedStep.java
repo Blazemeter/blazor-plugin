@@ -21,9 +21,15 @@ public final class RecordedStep {
     private final long eventHandlerId;
     private final Long componentId;
     private final String eventTypes;
+    private final long dotNetObjectId;
 
     private RecordedStep(Kind kind, String value, String arguments, String label, long eventHandlerId,
             Long componentId, String eventTypes) {
+        this(kind, value, arguments, label, eventHandlerId, componentId, eventTypes, 0L);
+    }
+
+    private RecordedStep(Kind kind, String value, String arguments, String label, long eventHandlerId,
+            Long componentId, String eventTypes, long dotNetObjectId) {
         this.kind = kind;
         this.value = value;
         this.arguments = arguments == null ? "" : arguments;
@@ -31,6 +37,7 @@ public final class RecordedStep {
         this.eventHandlerId = eventHandlerId;
         this.componentId = componentId;
         this.eventTypes = eventTypes == null ? "" : eventTypes;
+        this.dotNetObjectId = dotNetObjectId;
     }
 
     public static RecordedStep connect(String url) {
@@ -46,11 +53,16 @@ public final class RecordedStep {
     }
 
     public static RecordedStep type(String inputValue, long eventHandlerId, Long componentId, String eventTypes) {
+        return type(inputValue, eventHandlerId, componentId, eventTypes, 0L);
+    }
+
+    public static RecordedStep type(String inputValue, long eventHandlerId, Long componentId, String eventTypes,
+            long dotNetObjectId) {
         String shown = inputValue == null ? "" : inputValue;
         String label = componentId == null
                 ? "Blazor type #" + eventHandlerId + " = " + shown
                 : "Blazor type c" + componentId + " = " + shown;
-        return new RecordedStep(Kind.TYPE, shown, "", label, eventHandlerId, componentId, eventTypes);
+        return new RecordedStep(Kind.TYPE, shown, "", label, eventHandlerId, componentId, eventTypes, dotNetObjectId);
     }
 
     public static RecordedStep disconnect() {
@@ -83,6 +95,10 @@ public final class RecordedStep {
 
     public String eventTypes() {
         return eventTypes;
+    }
+
+    public long dotNetObjectId() {
+        return dotNetObjectId;
     }
 
     private static String path(String url) {

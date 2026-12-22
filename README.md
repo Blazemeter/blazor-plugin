@@ -47,6 +47,8 @@ Blazor often sends one WebSocket message per keystroke (`D`, `De`, `Dem`, `Demo`
 - Flush happens on `change`, another field, click/submit/navigate/stop, or a short idle after the last `input`.
 - Put `${username}`, a CSV column, or Blaze Data into the **Value** field. JMeter resolves it before the sampler runs.
 - On replay, **Type** expands the *resolved* value into progressive frames (length can differ from what was recorded). The parent sample stays one row; each frame is a **sub-result**.
+- .NET 8 dispatches events to the renderer's interop object rather than a static method. The recorder stores that object id on the sampler (`BlazorSampler.dotNetObjectId`, usually `1`), and replay sends the frames the same way. Plans recorded before this keep the older call shape.
+- A click, submit, or typed value that the server rejects (`JS.EndInvokeDotNet` with `false`) fails the sample with the server's message.
 
 ### Sign-in shortcuts
 

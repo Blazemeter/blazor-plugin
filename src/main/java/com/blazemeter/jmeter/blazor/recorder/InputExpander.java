@@ -15,6 +15,11 @@ public final class InputExpander {
 
     public static List<Frame> expand(String resolvedValue, long eventHandlerId, Long componentId,
             String eventTypes) {
+        return expand(resolvedValue, eventHandlerId, componentId, eventTypes, 0L);
+    }
+
+    public static List<Frame> expand(String resolvedValue, long eventHandlerId, Long componentId,
+            String eventTypes, long dotNetObjectId) {
         String value = resolvedValue == null ? "" : resolvedValue;
         List<String> types = DispatchEvent.splitEventTypes(eventTypes);
         boolean progressive = types.contains("input");
@@ -22,28 +27,30 @@ public final class InputExpander {
 
         List<Frame> frames = new ArrayList<>();
         if (progressive) {
-            frames.addAll(progressiveInputFrames(value, eventHandlerId, componentId));
+            frames.addAll(progressiveInputFrames(value, eventHandlerId, componentId, dotNetObjectId));
         }
         if (includeChange) {
-            frames.add(frame(eventHandlerId, "change", componentId, value));
+            frames.add(frame(eventHandlerId, "change", componentId, value, dotNetObjectId));
         }
         return frames;
     }
 
-    private static List<Frame> progressiveInputFrames(String value, long eventHandlerId, Long componentId) {
+    private static List<Frame> progressiveInputFrames(String value, long eventHandlerId, Long componentId,
+            long dotNetObjectId) {
         if (value.isEmpty()) {
-            return List.of(frame(eventHandlerId, "input", componentId, ""));
+            return List.of(frame(eventHandlerId, "input", componentId, "", dotNetObjectId));
         }
         List<Frame> frames = new ArrayList<>(value.length());
         for (int i = 1; i <= value.length(); i++) {
-            frames.add(frame(eventHandlerId, "input", componentId, value.substring(0, i)));
+            frames.add(frame(eventHandlerId, "input", componentId, value.substring(0, i), dotNetObjectId));
         }
         return frames;
     }
 
-    private static Frame frame(long eventHandlerId, String eventName, Long componentId, String value) {
+    private static Frame frame(long eventHandlerId, String eventName, Long componentId, String value,
+            long dotNetObjectId) {
         String argsJson = DispatchEvent.buildArgsJson(eventHandlerId, eventName, componentId, value);
-        return new Frame(eventName, value, argsJson, DispatchEvent.hubArgumentsFor(argsJson));
+        return new Frame(eventName, value, argsJson, DispatchEvent.hubArgumentsFor(argsJson, dotNetObjectId));
     }
 
     public record Frame(String eventName, String value, String argsJson, List<Object> hubArguments) {

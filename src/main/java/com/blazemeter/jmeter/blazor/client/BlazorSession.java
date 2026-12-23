@@ -85,7 +85,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class BlazorSession {
 
-    static final String USER_AGENT = "bzm-blazor-plugin/0.2.0";
+    static final String USER_AGENT = "bzm-blazor-plugin/0.5.0";
     private static final long SETTLE_MS = 600;
     private static final int MAX_BODY = 16 * 1024 * 1024;
     private static final Logger LOG = LoggerFactory.getLogger(BlazorSession.class);

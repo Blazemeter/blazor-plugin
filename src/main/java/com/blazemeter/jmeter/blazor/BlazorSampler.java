@@ -11,9 +11,11 @@ import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.jmeter.protocol.http.control.CookieManager;
 import org.apache.jmeter.samplers.AbstractSampler;
 import org.apache.jmeter.samplers.Entry;
 import org.apache.jmeter.samplers.SampleResult;
+import org.apache.jmeter.testelement.TestElement;
 import org.apache.jmeter.testelement.ThreadListener;
 
 /**
@@ -21,6 +23,9 @@ import org.apache.jmeter.testelement.ThreadListener;
  * a live page. Navigate, Invoke and Type reuse it. Disconnect closes it.
  * Type expands a resolved value into progressive DispatchEventAsync frames
  * and reports each as a sub-result.
+ *
+ * <p>An HTTP Cookie Manager in scope is the session's cookie store, so a
+ * login done by HTTP samplers carries into the circuit and back.
  */
 public class BlazorSampler extends AbstractSampler implements ThreadListener {
 
@@ -37,12 +42,15 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
     public static final String EVENT_HANDLER_ID = "BlazorSampler.eventHandlerId";
     public static final String COMPONENT_ID = "BlazorSampler.componentId";
     public static final String EVENT_TYPES = "BlazorSampler.eventTypes";
+    public static final String DOT_NET_OBJECT_ID = "BlazorSampler.dotNetObjectId";
 
     public static final String CONNECT = "Connect";
     public static final String NAVIGATE = "Navigate";
     public static final String INVOKE = "Invoke";
     public static final String TYPE = "Type";
     public static final String DISCONNECT = "Disconnect";
+
+    private transient CookieManager cookieManager;
 
     public void setServerUrl(String serverUrl) {
         setProperty(SERVER_URL, serverUrl);
@@ -134,6 +142,34 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
         return getPropertyAsString(EVENT_TYPES, "change");
     }
 
+    public void setDotNetObjectId(String dotNetObjectId) {
+        setProperty(DOT_NET_OBJECT_ID, dotNetObjectId);
+    }
+
+    public String getDotNetObjectId() {
+        return getPropertyAsString(DOT_NET_OBJECT_ID, "0");
+    }
+
+    /** Same hook {@code HTTPSamplerBase} uses: JMeter offers each config element in scope before a sample. */
+    @Override
+    public void addTestElement(TestElement element) {
+        if (element instanceof CookieManager manager) {
+            cookieManager = manager;
+            return;
+        }
+        super.addTestElement(element);
+    }
+
+    @Override
+    public void clearTestElementChildren() {
+        super.clearTestElementChildren();
+        cookieManager = null;
+    }
+
+    CookieManager cookieManager() {
+        return cookieManager;
+    }
+
     public int timeoutMs() {
         try {
             return Math.max(1000, Integer.parseInt(getTimeout().trim()));
@@ -172,7 +208,8 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
                 getInputValue(),
                 parseLong(getEventHandlerId(), 0L),
                 parseOptionalLong(getComponentId()),
-                getEventTypes());
+                getEventTypes(),
+                parseLong(getDotNetObjectId(), 0L));
         BlazorSession circuit = session();
         List<String> transcripts = new ArrayList<>();
         boolean ok = true;
@@ -259,6 +296,7 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
             throw new IllegalArgumentException("Server URL is empty");
         }
         BlazorSession session = new BlazorSession(timeoutMs());
+        shareCookies(session);
         SessionRegistry.replace(getConnection(), session);
         try {
             return session.open(getServerUrl().trim());
@@ -310,7 +348,15 @@ public class BlazorSampler extends AbstractSampler implements ThreadListener {
             throw new IllegalStateException("No open Blazor circuit named '" + getConnection()
                     + "'. Add a Connect sampler before this one.");
         }
+        shareCookies(session);
         return session;
+    }
+
+    /** A circuit keeps the manager it was given even if a later sampler is outside that manager's scope. */
+    private void shareCookies(BlazorSession session) {
+        if (cookieManager != null) {
+            session.useCookies(new JMeterCookieJar(cookieManager));
+        }
     }
 
     private String describe() {

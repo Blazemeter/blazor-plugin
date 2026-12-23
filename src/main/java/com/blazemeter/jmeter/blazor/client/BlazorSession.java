@@ -4,6 +4,7 @@ import com.blazemeter.jmeter.blazor.protocol.BlazorPack;
 import com.blazemeter.jmeter.blazor.protocol.Json;
 import com.blazemeter.jmeter.blazor.protocol.PageDocument;
 import com.blazemeter.jmeter.blazor.protocol.PageDocument.Marker;
+import com.blazemeter.jmeter.blazor.protocol.Urls;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -14,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -53,6 +55,7 @@ import org.eclipse.jetty.io.ClientConnector;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.util.thread.QueuedThreadPool;
+import org.eclipse.jetty.util.thread.ScheduledExecutorScheduler;
 import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.StatusCode;
 import org.eclipse.jetty.websocket.client.ClientUpgradeRequest;
@@ -82,7 +85,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class BlazorSession {
 
-    static final String USER_AGENT = "bzm-blazor-plugin/0.2.0";
+    static final String USER_AGENT = "bzm-blazor-plugin/0.5.0";
     private static final long SETTLE_MS = 600;
     private static final int MAX_BODY = 16 * 1024 * 1024;
     private static final Logger LOG = LoggerFactory.getLogger(BlazorSession.class);
@@ -94,15 +97,20 @@ public final class BlazorSession {
     private static final ConcurrentHashMap<String, Boolean> HTTP1_ONLY = new ConcurrentHashMap<>();
     /** Authorities whose certificate is not in the Java trust store. */
     private static final ConcurrentHashMap<String, Boolean> UNTRUSTED = new ConcurrentHashMap<>();
+    /** Authorities whose page load was redirected to a sign-in page on another host. */
+    private static final ConcurrentHashMap<String, Boolean> SIGN_IN = new ConcurrentHashMap<>();
     private static final List<String> HTTP2_MISMATCH_CODES = List.of(
             "frame_size_error", "protocol_error", "compression_error",
             "http_1_1_required_error", "inadequate_security_error");
     private static final ConcurrentHashMap<String, String> SPOKEN = new ConcurrentHashMap<>();
+    private static final int MAX_REDIRECTS = 10;
 
     private final int timeoutMs;
     private final InetSocketAddress proxy;
     private final StringBuilder transcript = new StringBuilder();
-    private final List<String> cookies = new ArrayList<>();
+    /** Cookies by host, in the order the server set them. */
+    private final Map<String, LinkedHashMap<String, String>> cookies = new HashMap<>();
+    private volatile CookieJar sharedCookies;
     private final LinkedBlockingQueue<Incoming> incoming = new LinkedBlockingQueue<>();
     private final AtomicReference<CircuitEndpoint> currentSocket = new AtomicReference<>();
     private final LinkedHashMap<String, ActiveRoot> roots = new LinkedHashMap<>();
@@ -126,10 +134,21 @@ public final class BlazorSession {
         this.proxy = proxy;
     }
 
+    /**
+     * Uses {@code jar} instead of the session's own cookies from now on, or
+     * the session's own cookies again when {@code jar} is null.
+     */
+    public void useCookies(CookieJar jar) {
+        this.sharedCookies = jar;
+    }
+
     public synchronized String open(String pageUrl) throws BlazorException {
         beginCall();
         try {
-            URI requested = URI.create(pageUrl);
+            URI requested = Urls.parse(pageUrl);
+            if (sharedCookies != null) {
+                log("Cookies from the HTTP Cookie Manager: " + cookieNames(cookieHeader(requested)));
+            }
             boolean untrusted = untrusted(requested);
             if (untrusted) {
                 noteUntrusted(requested);
@@ -142,12 +161,14 @@ public final class BlazorSession {
             pageUri = document.location();
             log("GET " + home.finalUri + " -> " + home.status + " " + home.version
                     + ", server roots " + document.serverMarkers().size());
+            requireBlazorPage(requested, home.finalUri, document);
             try {
                 get(URI.create(baseUri).resolve("_blazor/initializers"), null);
             } catch (Exception ex) {
                 log("initializers skipped: " + ex.getMessage());
             }
-            HttpResult negotiate = post(URI.create(baseUri).resolve("_blazor/negotiate?negotiateVersion=1"));
+            HttpResult negotiate = negotiate(requested);
+            requireHubAccess(requested, negotiate);
             requireHttp(negotiate, "negotiate");
             String token = connectionToken(negotiate.body);
             connectSocket(token);
@@ -315,7 +336,7 @@ public final class BlazorSession {
         if (http1) {
             upgrade.setHttpVersion(HttpVersion.HTTP_1_1.asString());
         }
-        String cookie = cookieHeader();
+        String cookie = cookieHeader(webSocketUri);
         if (!cookie.isEmpty()) {
             upgrade.setHeader("Cookie", cookie);
         }
@@ -381,11 +402,17 @@ public final class BlazorSession {
         if (message.data == null) {
             return false;
         }
-        if (message.data.length > 0 && message.data[0] == '{') {
-            log("<- " + new String(message.data, StandardCharsets.UTF_8).replace('\u001e', ' ').trim());
-            return false;
+        List<List<Object>> messages;
+        try {
+            messages = BlazorPack.decode(message.data);
+        } catch (IllegalArgumentException ex) {
+            // A 123-byte message starts with the length prefix 0x7B ('{'), so only what does not decode is JSON.
+            if (message.data.length > 0 && message.data[0] == '{') {
+                log("<- " + new String(message.data, StandardCharsets.UTF_8).replace('\u001e', ' ').trim());
+                return false;
+            }
+            throw ex;
         }
-        List<List<Object>> messages = BlazorPack.decode(message.data);
         boolean completed = false;
         for (List<Object> hub : messages) {
             log(BlazorPack.summarize(hub));
@@ -415,6 +442,9 @@ public final class BlazorSession {
         List<Object> arguments = BlazorPack.arguments(hub);
         if ("JS.Error".equals(target)) {
             throw failure(errorText(arguments));
+        }
+        if ("JS.EndInvokeDotNet".equals(target) && arguments.size() > 1 && Boolean.FALSE.equals(arguments.get(1))) {
+            throw failure("Server could not run the dispatched call: " + (arguments.size() > 2 ? arguments.get(2) : ""));
         }
         if ("JS.RenderBatch".equals(target) && !arguments.isEmpty() && arguments.get(0) instanceof Number number) {
             long renderId = number.longValue();
@@ -481,14 +511,29 @@ public final class BlazorSession {
         }
     }
 
+    /**
+     * Redirects are followed here rather than by Jetty, so a cookie set on a
+     * redirect (a sign-in shortcut such as {@code /FakeLogin -> 302 /}) is
+     * sent on the next hop.
+     */
     private HttpResult get(URI uri, String accept) throws Exception {
-        return exchange(() -> {
-            Request request = request(uri).method(HttpMethod.GET);
-            if (accept != null) {
-                request.headers(headers -> headers.put(HttpHeader.ACCEPT, accept));
+        URI target = uri;
+        for (int hop = 0; ; hop++) {
+            URI current = target;
+            HttpResult result = exchange(() -> {
+                Request request = request(current).method(HttpMethod.GET).followRedirects(false);
+                if (accept != null) {
+                    request.headers(headers -> headers.put(HttpHeader.ACCEPT, accept));
+                }
+                return request;
+            });
+            if (!result.isRedirect() || hop >= MAX_REDIRECTS) {
+                return result;
             }
-            return request;
-        });
+            target = current.resolve(Urls.parse(result.location));
+            log("GET " + current + " -> " + result.status + " " + target
+                    + (result.setCookies.isEmpty() ? "" : ", sets cookie " + String.join(", ", result.setCookies)));
+        }
     }
 
     private HttpResult post(URI uri) throws Exception {
@@ -520,7 +565,7 @@ public final class BlazorSession {
         request.onResponseBegin(response -> landed.set(response.getRequest().getURI()));
         ContentResponse response = new CompletableResponseListener(request, MAX_BODY).send()
                 .get(timeoutMs, TimeUnit.MILLISECONDS);
-        remember(response.getHeaders());
+        List<String> setCookies = remember(response.getRequest().getURI(), response.getHeaders());
         URI finalUri = landed.get() == null ? response.getRequest().getURI() : landed.get();
         byte[] content = response.getContent() == null ? new byte[0] : response.getContent();
         if (header(response.getHeaders(), HttpHeader.CONTENT_ENCODING).toLowerCase(Locale.ROOT).contains("gzip")) {
@@ -531,7 +576,8 @@ public final class BlazorSession {
             LOG.info("{} responded {}", authority(finalUri), version);
         }
         return new HttpResult(response.getStatus(), finalUri, new String(content, StandardCharsets.UTF_8),
-                header(response.getHeaders(), "ssr-framing"), version);
+                header(response.getHeaders(), "ssr-framing"), version, header(response.getHeaders(), HttpHeader.LOCATION),
+                setCookies);
     }
 
     private void noteUntrusted(URI uri) {
@@ -634,27 +680,43 @@ public final class BlazorSession {
                 .timeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .followRedirects(true)
                 .headers(headers -> headers.put(HttpHeader.ACCEPT_ENCODING, "identity"));
-        String cookie = cookieHeader();
+        String cookie = cookieHeader(uri);
         if (!cookie.isEmpty()) {
             request.headers(headers -> headers.put(HttpHeader.COOKIE, cookie));
         }
         return request;
     }
 
-    private void remember(HttpFields headers) {
+    private List<String> remember(URI uri, HttpFields headers) {
+        List<String> names = new ArrayList<>();
+        CookieJar shared = sharedCookies;
+        LinkedHashMap<String, String> jar = cookies.computeIfAbsent(cookieHost(uri), host -> new LinkedHashMap<>());
         for (HttpField field : headers) {
             if (field.getHeader() != HttpHeader.SET_COOKIE) {
                 continue;
             }
-            String pair = field.getValue().split(";", 2)[0].trim();
+            if (shared != null) {
+                shared.store(uri, field.getValue());
+                names.add(field.getValue().split("=", 2)[0].trim());
+                continue;
+            }
+            String[] parts = field.getValue().split(";", 2);
+            String pair = parts[0].trim();
             int equals = pair.indexOf('=');
             if (equals <= 0) {
                 continue;
             }
-            String name = pair.substring(0, equals);
-            cookies.removeIf(existing -> existing.startsWith(name + "="));
-            cookies.add(pair);
+            String name = pair.substring(0, equals).trim();
+            String value = pair.substring(equals + 1).trim();
+            boolean expired = parts.length > 1 && parts[1].toLowerCase(Locale.ROOT).replace(" ", "").contains("max-age=0");
+            if (value.isEmpty() || expired) {
+                jar.remove(name);
+            } else {
+                jar.put(name, value);
+            }
+            names.add(name);
         }
+        return names;
     }
 
     private static String header(HttpFields headers, HttpHeader name) {
@@ -681,8 +743,33 @@ public final class BlazorSession {
         }
     }
 
-    private String cookieHeader() {
-        return String.join("; ", cookies);
+    private String cookieHeader(URI uri) {
+        CookieJar shared = sharedCookies;
+        if (shared != null) {
+            return shared.header(uri);
+        }
+        LinkedHashMap<String, String> jar = cookies.get(cookieHost(uri));
+        if (jar == null || jar.isEmpty()) {
+            return "";
+        }
+        List<String> pairs = new ArrayList<>();
+        jar.forEach((name, value) -> pairs.add(name + "=" + value));
+        return String.join("; ", pairs);
+    }
+
+    private static String cookieNames(String header) {
+        List<String> names = new ArrayList<>();
+        for (String pair : header.split(";")) {
+            String name = pair.split("=", 2)[0].trim();
+            if (!name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return names.isEmpty() ? "none" : String.join(", ", names);
+    }
+
+    private static String cookieHost(URI uri) {
+        return uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
     }
 
     private String connectionToken(String body) throws BlazorException {
@@ -713,12 +800,12 @@ public final class BlazorSession {
     }
 
     private URI resolve(String location) {
-        URI target = URI.create(location);
+        URI target = Urls.parse(location);
         if (target.isAbsolute()) {
             return target;
         }
         String base = pageUri.isEmpty() ? baseUri : pageUri;
-        return URI.create(base).resolve(location);
+        return URI.create(base).resolve(target);
     }
 
     private static String unframe(HttpResult page) {
@@ -733,6 +820,63 @@ public final class BlazorSession {
             }
         }
         return page.body;
+    }
+
+    /**
+     * A site behind single sign-on answers a page load without its cookie by
+     * redirecting to the identity provider, whose page has no Blazor roots.
+     * A redirect to another origin that still serves Blazor, such as HTTP to
+     * HTTPS, is followed.
+     */
+    private void requireBlazorPage(URI requested, URI landed, PageDocument document) throws BlazorException {
+        if (!document.serverMarkers().isEmpty() || authority(landed).equals(authority(requested))) {
+            return;
+        }
+        String signIn = landed.getScheme() + "://" + landed.getRawAuthority()
+                + (landed.getRawPath() == null ? "" : landed.getRawPath());
+        throw signInFailure(requested, "Connect was redirected to sign-in at " + signIn + ".");
+    }
+
+    /**
+     * A login form on the app's own host can look like any page without Blazor
+     * roots; the protected negotiate endpoint is what tells, by redirecting
+     * elsewhere or answering 401/403.
+     */
+    private void requireHubAccess(URI requested, HttpResult negotiate) throws BlazorException {
+        String path = negotiate.finalUri.getRawPath();
+        if (path == null || !path.endsWith("/_blazor/negotiate")) {
+            URI landed = negotiate.finalUri;
+            throw signInFailure(requested, "Connect was redirected to sign-in at " + landed.getScheme() + "://"
+                    + landed.getRawAuthority() + (path == null ? "" : path) + ".");
+        }
+        if (negotiate.status == 401 || negotiate.status == 403) {
+            throw signInFailure(requested, "Connect needs sign-in: the Blazor hub answered HTTP " + negotiate.status + ".");
+        }
+    }
+
+    /** Jetty rejects a 401 or 403 without {@code WWW-Authenticate} as a protocol violation before it is a result. */
+    private HttpResult negotiate(URI requested) throws Exception {
+        try {
+            return post(URI.create(baseUri).resolve("_blazor/negotiate?negotiateVersion=1"));
+        } catch (Exception ex) {
+            for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+                if (cause instanceof org.eclipse.jetty.client.HttpResponseException refused
+                        && (refused.getResponse().getStatus() == 401 || refused.getResponse().getStatus() == 403)) {
+                    throw signInFailure(requested,
+                            "Connect needs sign-in: the Blazor hub answered HTTP " + refused.getResponse().getStatus() + ".");
+                }
+            }
+            throw ex;
+        }
+    }
+
+    private BlazorException signInFailure(URI requested, String reason) {
+        String message = reason
+                + " Start Connect at a login URL, or log in with HTTP samplers and an HTTP Cookie Manager.";
+        if (SIGN_IN.putIfAbsent(authority(requested), Boolean.TRUE) == null) {
+            LOG.warn("{} (requested {})", message, requested);
+        }
+        return failure(message);
     }
 
     private void requireHttp(HttpResult result, String what) throws BlazorException {
@@ -994,6 +1138,8 @@ public final class BlazorSession {
             HttpClient http = new HttpClient(transport);
             http.setName("blazor-http");
             http.setExecutor(executor);
+            // Shared clients live as long as the JVM; non-daemon threads would keep jmeter -n running after the test.
+            http.setScheduler(new ScheduledExecutorScheduler("blazor-http-scheduler", true));
             http.setConnectTimeout(10_000);
             http.setIdleTimeout(120_000);
             http.setFollowRedirects(true);
@@ -1007,6 +1153,9 @@ public final class BlazorSession {
 
         private static JettyStack start(HttpClient http, boolean sharedClient, boolean trustServer) throws Exception {
             WebSocketClient sockets = new WebSocketClient(http);
+            for (QueuedThreadPool pool : sockets.getContainedBeans(QueuedThreadPool.class)) {
+                pool.setDaemon(true);
+            }
             sockets.setMaxBinaryMessageSize(MAX_BODY);
             sockets.setMaxTextMessageSize(1024 * 1024);
             sockets.setIdleTimeout(Duration.ofSeconds(120));
@@ -1057,13 +1206,23 @@ public final class BlazorSession {
         private final String body;
         private final String framing;
         private final String version;
+        private final String location;
+        private final List<String> setCookies;
 
-        private HttpResult(int status, URI finalUri, String body, String framing, String version) {
+        private HttpResult(int status, URI finalUri, String body, String framing, String version, String location,
+                List<String> setCookies) {
             this.status = status;
             this.finalUri = finalUri;
             this.body = body;
             this.framing = framing == null ? "" : framing;
             this.version = version == null ? "" : version;
+            this.location = location == null ? "" : location;
+            this.setCookies = setCookies;
+        }
+
+        private boolean isRedirect() {
+            return (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                    && !location.isEmpty();
         }
     }
 

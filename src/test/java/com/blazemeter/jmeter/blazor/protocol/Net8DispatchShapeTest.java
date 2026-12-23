@@ -34,7 +34,27 @@ class Net8DispatchShapeTest {
             assertEquals(1, steps.size());
             assertEquals(RecordedStep.Kind.TYPE, steps.get(0).kind());
             assertEquals("Demo", steps.get(0).value());
+            assertEquals(1L, steps.get(0).dotNetObjectId());
         }
+    }
+
+    @Test
+    void typeReplayUsesTheRendererObjectTheBrowserDispatchedTo() {
+        List<com.blazemeter.jmeter.blazor.recorder.InputExpander.Frame> frames =
+                com.blazemeter.jmeter.blazor.recorder.InputExpander.expand("Lab", 16L, 23L, "change", 1L);
+        List<Object> hub = frames.get(0).hubArguments();
+        assertEquals(null, hub.get(1));
+        assertEquals("DispatchEventAsync", hub.get(2));
+        assertEquals(1L, hub.get(3));
+        assertEquals(1L, DispatchEvent.parseHubArguments(hub).dotNetObjectId());
+    }
+
+    @Test
+    void typeReplayKeepsTheOlderShapeWithoutARecordedObject() {
+        List<Object> hub = com.blazemeter.jmeter.blazor.recorder.InputExpander.expand("Lab", 16L, 23L, "change")
+                .get(0).hubArguments();
+        assertEquals("", hub.get(1));
+        assertEquals(0L, hub.get(3));
     }
 
     @Test

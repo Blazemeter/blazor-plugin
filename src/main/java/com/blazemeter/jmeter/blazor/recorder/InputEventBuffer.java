@@ -32,6 +32,7 @@ public final class InputEventBuffer implements AutoCloseable {
 
     private String openKey;
     private long eventHandlerId;
+    private long dotNetObjectId;
     private Long componentId;
     private String value = "";
     private final Set<String> eventTypes = new LinkedHashSet<>();
@@ -85,6 +86,7 @@ public final class InputEventBuffer implements AutoCloseable {
         eventHandlerId = event.eventHandlerId();
         componentId = event.componentId();
         value = event.valueAsString();
+        dotNetObjectId = event.dotNetObjectId();
         eventTypes.add(event.eventName());
     }
 
@@ -131,11 +133,12 @@ public final class InputEventBuffer implements AutoCloseable {
             return null;
         }
         RecordedStep step = RecordedStep.type(value, eventHandlerId, componentId,
-                DispatchEvent.joinEventTypes(eventTypes));
+                DispatchEvent.joinEventTypes(eventTypes), dotNetObjectId);
         openKey = null;
         value = "";
         componentId = null;
         eventHandlerId = 0L;
+        dotNetObjectId = 0L;
         eventTypes.clear();
         return step;
     }

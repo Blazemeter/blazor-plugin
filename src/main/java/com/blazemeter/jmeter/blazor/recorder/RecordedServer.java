@@ -1,5 +1,6 @@
 package com.blazemeter.jmeter.blazor.recorder;
 
+import com.blazemeter.jmeter.blazor.protocol.Urls;
 import java.net.URI;
 import java.util.Map;
 
@@ -68,7 +69,7 @@ public final class RecordedServer {
             return "";
         }
         try {
-            URI uri = URI.create(url.trim());
+            URI uri = Urls.parse(url);
             if (uri.getScheme() == null || uri.getRawAuthority() == null || uri.getRawAuthority().isEmpty()) {
                 return "";
             }

@@ -6,7 +6,7 @@
 
     <groupId>com.blazemeter</groupId>
     <artifactId>jmeter-bzm-blazor</artifactId>
-    <version>0.4.1</version>
+    <version>0.5.0</version>
     <name>BlazeMeter Blazor Plugin for JMeter</name>
     <description>Record and replay Blazor Server circuits (SignalR blazorpack) from JMeter.</description>
     <url>https://github.com/Blazemeter</url>
@@ -30,6 +30,12 @@
         <dependency>
             <groupId>org.apache.jmeter</groupId>
             <artifactId>ApacheJMeter_core</artifactId>
+            <version>${jmeter.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.jmeter</groupId>
+            <artifactId>ApacheJMeter_http</artifactId>
             <version>${jmeter.version}</version>
             <scope>provided</scope>
         </dependency>

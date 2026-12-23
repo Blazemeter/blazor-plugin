@@ -167,7 +167,8 @@ public final class BlazorSession {
             } catch (Exception ex) {
                 log("initializers skipped: " + ex.getMessage());
             }
-            HttpResult negotiate = post(URI.create(baseUri).resolve("_blazor/negotiate?negotiateVersion=1"));
+            HttpResult negotiate = negotiate(requested);
+            requireHubAccess(requested, negotiate);
             requireHttp(negotiate, "negotiate");
             String token = connectionToken(negotiate.body);
             connectSocket(token);
@@ -833,12 +834,49 @@ public final class BlazorSession {
         }
         String signIn = landed.getScheme() + "://" + landed.getRawAuthority()
                 + (landed.getRawPath() == null ? "" : landed.getRawPath());
-        String message = "Connect was redirected to sign-in at " + signIn
-                + ". Replay does not send the recorded browser's sign-in cookies.";
+        throw signInFailure(requested, "Connect was redirected to sign-in at " + signIn + ".");
+    }
+
+    /**
+     * A login form on the app's own host can look like any page without Blazor
+     * roots; the protected negotiate endpoint is what tells, by redirecting
+     * elsewhere or answering 401/403.
+     */
+    private void requireHubAccess(URI requested, HttpResult negotiate) throws BlazorException {
+        String path = negotiate.finalUri.getRawPath();
+        if (path == null || !path.endsWith("/_blazor/negotiate")) {
+            URI landed = negotiate.finalUri;
+            throw signInFailure(requested, "Connect was redirected to sign-in at " + landed.getScheme() + "://"
+                    + landed.getRawAuthority() + (path == null ? "" : path) + ".");
+        }
+        if (negotiate.status == 401 || negotiate.status == 403) {
+            throw signInFailure(requested, "Connect needs sign-in: the Blazor hub answered HTTP " + negotiate.status + ".");
+        }
+    }
+
+    /** Jetty rejects a 401 or 403 without {@code WWW-Authenticate} as a protocol violation before it is a result. */
+    private HttpResult negotiate(URI requested) throws Exception {
+        try {
+            return post(URI.create(baseUri).resolve("_blazor/negotiate?negotiateVersion=1"));
+        } catch (Exception ex) {
+            for (Throwable cause = ex; cause != null; cause = cause.getCause()) {
+                if (cause instanceof org.eclipse.jetty.client.HttpResponseException refused
+                        && (refused.getResponse().getStatus() == 401 || refused.getResponse().getStatus() == 403)) {
+                    throw signInFailure(requested,
+                            "Connect needs sign-in: the Blazor hub answered HTTP " + refused.getResponse().getStatus() + ".");
+                }
+            }
+            throw ex;
+        }
+    }
+
+    private BlazorException signInFailure(URI requested, String reason) {
+        String message = reason
+                + " Start Connect at a login URL, or log in with HTTP samplers and an HTTP Cookie Manager.";
         if (SIGN_IN.putIfAbsent(authority(requested), Boolean.TRUE) == null) {
             LOG.warn("{} (requested {})", message, requested);
         }
-        throw failure(message);
+        return failure(message);
     }
 
     private void requireHttp(HttpResult result, String what) throws BlazorException {

@@ -83,6 +83,50 @@ class SignInRedirectTest {
         }
     }
 
+    @Test
+    void loginFormOnTheSameHostFailsConnectAtNegotiate() throws Exception {
+        HttpServer app = start(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/Account/Login".equals(path)) {
+                respond(exchange, 200, "<html><head><base href=\"/\"></head><body><form method=\"post\"></form></body></html>");
+            } else {
+                redirect(exchange, "/Account/Login?ReturnUrl=" + path);
+            }
+        });
+
+        BlazorSession session = new BlazorSession(5_000);
+        try {
+            BlazorException failure = assertThrows(BlazorException.class, () -> session.open(origin(app) + "/users"));
+            assertTrue(failure.getMessage().startsWith(
+                    "Connect was redirected to sign-in at " + origin(app) + "/Account/Login."), failure.getMessage());
+            assertTrue(failure.getMessage().contains("HTTP Cookie Manager"), failure.getMessage());
+        } finally {
+            session.close();
+        }
+    }
+
+    @Test
+    void hubThatRefusesTheConnectionAsksForSignIn() throws Exception {
+        HttpServer app = start(exchange -> {
+            if (exchange.getRequestURI().getPath().endsWith("/_blazor/negotiate")) {
+                exchange.getResponseHeaders().add("WWW-Authenticate", "Bearer");
+                respond(exchange, 401, "");
+            } else {
+                respond(exchange, 200, "<html><head><base href=\"/\"></head><body>"
+                        + "<!--Blazor:{\"type\":\"server\",\"sequence\":0,\"descriptor\":\"d\"}--></body></html>");
+            }
+        });
+
+        BlazorSession session = new BlazorSession(5_000);
+        try {
+            BlazorException failure = assertThrows(BlazorException.class, () -> session.open(origin(app) + "/"));
+            assertTrue(failure.getMessage().startsWith("Connect needs sign-in: the Blazor hub answered HTTP 401."),
+                    failure.getMessage());
+        } finally {
+            session.close();
+        }
+    }
+
     private HttpServer start(Handler handler) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.createContext("/", exchange -> {
@@ -101,6 +145,7 @@ class SignInRedirectTest {
 
     private static void redirect(HttpExchange exchange, String location) throws IOException {
         exchange.getResponseHeaders().add("Location", location);
+        exchange.getResponseHeaders().add("Connection", "close");
         exchange.sendResponseHeaders(302, -1);
     }
 
